@@ -17,9 +17,10 @@
 #include <stdbool.h>
 #endif
 
-#define SHENG_WIFI_HELD_MS 60000u
+// 延长 5GHz AP 缓存保留至 3 分钟，防止单次漏扫即从列表消失；同时缩短重扫间隔至 10 秒加快列表刷新。
+#define SHENG_WIFI_HELD_MS 180000u
 #define SHENG_WIFI_LINK_SETTLE_MS 15000u
-#define SHENG_WIFI_RESCAN_MS 20000u
+#define SHENG_WIFI_RESCAN_MS 10000u
 #define SHENG_WIFI_AIR_CHANNELS 64u
 
 // When each channel was last scanned on the air, in ms of a clock that starts above 0; 0: not yet. Zero-initialised.

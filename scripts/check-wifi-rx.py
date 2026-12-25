@@ -25,7 +25,7 @@ struct Mbuf {
   void *header{};
   uint32_t csum_flags{}, csum_val{};
 };
-using mbuf_t = Mbuf *; using errno_t = int;
+using mbuf_t = Mbuf *; using errno_t = int; using ifnet_t = int;
 using nw_packet_reader = int (*)(void *, size_t, void *, size_t);
 enum {
   NW_CSUM_RX_VALID     = 1u << 0,
@@ -42,6 +42,19 @@ static mbuf_t gRxSpare, gRxSpareParked;
 static uint32_t gRxBulkAllocations, gRxAllocRetries;
 static uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch;
 static uint32_t gRxBatchSizes[7];
+constexpr uint32_t kRxQueueMaxPackets = 1024u;
+constexpr uint32_t kRxDeliverMaxBatch = 64u;
+constexpr uint32_t kRxCoalesceTarget = 48u;
+struct IOLock { int dummy{}; };
+static IOLock gFakeRxLock;
+static IOLock *gRxLock = &gFakeRxLock;
+static mbuf_t gRxQHead, gRxQTail;
+static uint32_t gRxQPackets, gRxQBytes, gRxQPeakPackets, gRxQDrops;
+static bool gRxDeliveryReady = false;
+static unsigned gRxLockCalls, gRxUnlockCalls, gRxWakeCalls;
+static void IOLockLock(IOLock *l) { assert(l == &gFakeRxLock); gRxLockCalls++; }
+static void IOLockUnlock(IOLock *l) { assert(l == &gFakeRxLock); gRxUnlockCalls++; }
+static void IOLockWakeup(IOLock *l, void *ev, bool one) { assert(l == &gFakeRxLock && ev == &gRxQPackets && one); gRxWakeCalls++; }
 static bool gRxProfile = true;
 static bool gHwCsum = true;
 static struct { uint64_t alloc, copy, input; } gRxTime;
@@ -101,6 +114,7 @@ static size_t mbuf_len(mbuf_t m) { return m->length; }
 static void mbuf_setdata(mbuf_t m, void *p, size_t n) { m->offset = static_cast<uint8_t *>(p) - m->data.data(); m->length = n; }
 static void mbuf_setlen(mbuf_t m, size_t n) { assert(m->offset + n <= m->data.size()); m->length = n; }
 static void mbuf_pkthdr_setlen(mbuf_t m, size_t n) { m->packet_length = n; }
+static size_t mbuf_pkthdr_len(mbuf_t m) { return m->packet_length; }
 static void mbuf_pkthdr_setrcvif(mbuf_t, int) {}
 static void mbuf_pkthdr_setheader(mbuf_t m, void *p) { m->header = p; }
 static void mbuf_setnextpkt(mbuf_t m, mbuf_t next) { m->nextpkt = next; }
@@ -155,9 +169,11 @@ static std::vector<uint8_t> frame(unsigned size, uint8_t salt) {
 }
 int main() {
   auto a = frame(1500, 0x5a), b = frame(14, 0x99), c = frame(4096, 0x27);
-  for (unsigned i = 0; i < 64; i++) on_rx(a.data(), a.size());
-  assert(!input_calls && gRxPendingPackets == 64 && gRxBulkAllocations == 1 && tapped.size() == 64); flush_rx();
-  assert(input_calls == 1 && reported_packets == 64 && gRxFrames == 64 && !live && !gRxSpare && !gRxSpareParked);
+  for (unsigned i = 0; i < 63; i++) on_rx(a.data(), a.size());
+  assert(!input_calls && gRxPendingPackets == 63 && gRxBulkAllocations == 1 && tapped.size() == 63);
+  on_rx(a.data(), a.size());
+  assert(input_calls == 1 && reported_packets == 64 && gRxFrames == 64 && !live && !gRxSpare && !gRxSpareParked && tapped.size() == 64);
+  flush_rx(); assert(input_calls == 1);
 #if SHENG_WIFI_ETHERNET
   assert(stat_inc_calls == 1 && stat_inc_packets == 64 && stat_inc_bytes == 64 * 1500);
 #else
@@ -176,7 +192,7 @@ int main() {
   age_rx_spares(); age_rx_spares();
   delivered.clear(); delivered_csum.clear(); tapped.clear();
   for (unsigned i = 0; i < 128; i++) on_rx(b.data(), b.size());
-  assert(input_calls == 3 && gRxLargestBatch == 128 && gRxBatchSizes[6] == 2 && !live && tapped.size() == 128); flush_rx(); assert(input_calls == 3);
+  assert(input_calls == 4 && gRxLargestBatch == 64 && gRxBatchSizes[6] == 3 && !live && tapped.size() == 128); flush_rx(); assert(input_calls == 4);
   for (const auto &packet : delivered) assert(packet == b);
   for (const auto &packet : tapped) assert(packet == b);
   delivered.clear(); delivered_csum.clear(); tapped.clear(); const unsigned before = noted_bytes; on_rx(c.data(), c.size()); flush_rx();
@@ -243,7 +259,41 @@ int main() {
   gIf = 1; gRxProfile = false; const auto times = gRxTime; const auto clock = ticks; const auto orders = ordered;
   on_rx(a.data(), a.size()); flush_rx(); age_rx_spares(); age_rx_spares();
   assert(ticks == clock && ordered == orders && gRxTime.alloc == times.alloc && gRxTime.copy == times.copy && gRxTime.input == times.input && !live);
-  puts("PASS: production RX batching (128), HW RX checksum offload, BPF input tap, 64-packet refill kept between batches and aged out when idle, pressure flush/retry, packet chains, "
+  // 异步有界 RX 投递队列测试：验证 O(1) 拼接、空->非空与>=48 唤醒、64 包切分投递及超 1024 上限时丢弃最旧包无泄漏。
+  delivered.clear(); delivered_csum.clear(); tapped.clear();
+  gRxDeliveryReady = true;
+  const unsigned wakes0 = gRxWakeCalls, inputs0 = input_calls;
+  on_rx(a.data(), a.size()); flush_rx();
+  assert(input_calls == inputs0 && gRxQPackets == 1 && gRxQBytes == a.size() && gRxWakeCalls == wakes0 + 1);
+  // 再次入队少量包（总计 10 < 48）不应触发额外唤醒，留给微聚批窗口。
+  for (unsigned i = 0; i < 9; i++) on_rx(a.data(), a.size());
+  flush_rx();
+  assert(gRxQPackets == 10 && gRxQBytes == 10 * a.size() && gRxWakeCalls == wakes0 + 1);
+  // 达到或超过 48 包时立即唤醒消费线程。
+  for (unsigned i = 0; i < 40; i++) on_rx(a.data(), a.size());
+  flush_rx();
+  assert(gRxQPackets == 50 && gRxQBytes == 50 * a.size() && gRxWakeCalls == wakes0 + 2);
+  // 验证超过 1024 上限时丢弃最旧包且无 mbuf 泄漏，最新包完整保留。
+  for (unsigned i = 0; i < 1050; i++) {
+    auto seqFrame = frame(100, static_cast<uint8_t>(i & 0xff));
+    on_rx(seqFrame.data(), seqFrame.size());
+  }
+  flush_rx();
+  assert(gRxQPackets == kRxQueueMaxPackets && gRxQPeakPackets == kRxQueueMaxPackets && gRxQDrops == 76);
+  // 按每次最多 64 帧分批取出并投递，最终队列清空且零内存泄漏。
+  unsigned drained = 0;
+  while (gRxQPackets > 0) {
+    uint32_t cnt = 0, bytes = 0; bool more = false;
+    mbuf_t batch = rx_dequeue_locked(kRxDeliverMaxBatch, &cnt, &bytes, &more);
+    assert(batch && cnt > 0 && cnt <= kRxDeliverMaxBatch && more == (gRxQPackets > 0));
+    deliver_rx_batch(batch, cnt, bytes);
+    drained += cnt;
+  }
+  assert(drained == kRxQueueMaxPackets && gRxQPackets == 0 && gRxQBytes == 0 && !gRxQHead && !gRxQTail);
+  assert(delivered.size() == kRxQueueMaxPackets && delivered.back() == frame(100, static_cast<uint8_t>(1049 & 0xff)));
+  gRxDeliveryReady = false;
+  age_rx_spares(); age_rx_spares(); assert(!live);
+  puts("PASS: production RX batching (64), async bounded queue (1024 cap + drop-oldest + 64-chunk), HW RX checksum offload, BPF input tap, 64-packet refill, pressure flush/retry, packet chains, "
        "alignment, classification from the copy, stage timing only on request and input-error ownership");
 }
 '''

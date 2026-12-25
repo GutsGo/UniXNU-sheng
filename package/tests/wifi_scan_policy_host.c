@@ -16,6 +16,7 @@ static void a_network_long_unheard_is_not_handed_out(void)
 {
     CHECK(!sheng_wifi_held_stale(0));        // the joined network, and one heard this instant
     CHECK(!sheng_wifi_held_stale(7000));
+    CHECK(!sheng_wifi_held_stale(120000));   // 2 分钟内未重新扫到的 5GHz AP 仍应保留在列表中
     CHECK(!sheng_wifi_held_stale(SHENG_WIFI_HELD_MS));
     CHECK(sheng_wifi_held_stale(SHENG_WIFI_HELD_MS + 1));
     CHECK(sheng_wifi_held_stale(266000));    // listed for hours after its access point was out of range

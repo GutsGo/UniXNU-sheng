@@ -1322,9 +1322,9 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);
             sliceStarted = pNowNs();
-        } else if (pNowNs() - sliceStarted >= 4000000) {
-            // Let ready network/input threads run between sustained batches.
-            // This checks pending preemption without adding a fixed sleep.
+        } else if (pNowNs() - sliceStarted >= 1500000) {
+            // 在持续高吞吐批次之间以 1.5 ms 切片主动让出调度权，避免 wifiThread
+            // 跨过 120Hz 8.33 ms 帧预算而饿死 WindowServer / HID / 网络输入线程。
             thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();
         }
         const uint64_t now = pNow();

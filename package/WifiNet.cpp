@@ -8,6 +8,7 @@
 // to the log (type, direction, length) and a request that is not handled is refused, so which ones the framework needs shows in the log.
 #ifndef SHENG_WIFI_TX_HOST_TEST
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IORegistryEntry.h>
@@ -164,6 +165,15 @@ mbuf_t gRxSpareParked;   // the same list between two batches: the next batch ta
 uint32_t gRxBulkAllocations, gRxAllocRetries;
 uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch;
 uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 64 frames
+// 独立 RX 投递线程的有界队列状态（将 ifnet_input 从 wifiThread 解耦，避免高吞吐阻塞驱动轮询）
+constexpr uint32_t kRxQueueMaxPackets = 1024u;
+constexpr uint32_t kRxDeliverMaxBatch = 64u;
+constexpr uint32_t kRxCoalesceTarget = 48u;
+constexpr uint32_t kRxBulkTrigger = 8u;
+IOLock *gRxLock;
+mbuf_t gRxQHead, gRxQTail;
+uint32_t gRxQPackets, gRxQBytes, gRxQPeakPackets, gRxQDrops;
+bool gRxDeliveryReady;
 uint32_t gTxRefused;         // frames the module's transmit queue did not take
 // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
 bool gRxProfile;
@@ -413,33 +423,114 @@ void free_rx_list(mbuf_t list) {
 // The traffic thread, once a second: spare packets that no batch took back during that second go back to the system.
 void age_rx_spares() {
   static uint32_t seen;
-  const uint32_t batches = gRxBatches;
+  const uint32_t batches = __atomic_load_n(&gRxBatches, __ATOMIC_ACQUIRE);
   if (batches == seen) free_rx_list(__atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL));
   seen = batches;
 }
+void deliver_rx_batch(mbuf_t packets, uint32_t count, uint32_t bytes) {
+  if (!packets || !count) return;
+  ifnet_t ifp = __atomic_load_n(&gIf, __ATOMIC_ACQUIRE);
+  if (!ifp) { free_rx_list(packets); return; }
+  struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
+  const uint64_t began = rx_now();
+#if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
+  const errno_t error = ifnet_input(ifp, packets, nullptr);
+  (void)inc;
+#else
+  const errno_t error = ifnet_input(ifp, packets, &inc);
+#endif
+  gRxTime.input += rx_now() - began;
+  __atomic_fetch_add(&gRxBatches, 1u, __ATOMIC_RELEASE);
+  if (count > gRxLargestBatch) gRxLargestBatch = count;
+  gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
+  if (error) { gRxErrors += count; gRxLastError = error; }
+  else {
+#if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
+    // IOEthernetInterface attaches a host-only Skywalk compat nexus (IFCAP_SKYWALK set without nx_netif_compat_receive), so
+    // dlil_input_sync skips dlil_input_stats_sync and leaves ifi_ipackets at 0 unless incremented here like if_output.
+    ifnet_stat_increment_in(ifp, count, bytes, 0);
+#endif
+    gRxFrames += count;
+  }
+}
+// 持锁 O(1) 拼接批次到有界 RX 队列；超出上限时从队头裁剪最旧包并返回，由调用方在解锁后释放。
+mbuf_t rx_enqueue_locked(mbuf_t head, mbuf_t tail, uint32_t count, uint32_t bytes, bool *shouldWake) {
+  const bool wasEmpty = (gRxQPackets == 0u);
+  if (gRxQTail) mbuf_setnextpkt(gRxQTail, head); else gRxQHead = head;
+  gRxQTail = tail;
+  gRxQPackets += count;
+  gRxQBytes += bytes;
+  mbuf_t dropped = nullptr;
+  if (gRxQPackets > kRxQueueMaxPackets) {
+    uint32_t excess = gRxQPackets - kRxQueueMaxPackets;
+    dropped = gRxQHead;
+    mbuf_t dropTail = nullptr;
+    uint32_t dropBytes = 0u;
+    for (uint32_t i = 0; i < excess && gRxQHead; ++i) {
+      dropTail = gRxQHead;
+      dropBytes += static_cast<uint32_t>(mbuf_pkthdr_len(dropTail)) + 14u;
+      gRxQHead = mbuf_nextpkt(dropTail);
+    }
+    if (dropTail) mbuf_setnextpkt(dropTail, nullptr);
+    if (!gRxQHead) gRxQTail = nullptr;
+    gRxQPackets -= excess;
+    gRxQBytes = gRxQBytes >= dropBytes ? gRxQBytes - dropBytes : 0u;
+    gRxQDrops += excess;
+  }
+  if (gRxQPackets > gRxQPeakPackets) gRxQPeakPackets = gRxQPackets;
+  if (shouldWake) *shouldWake = wasEmpty || gRxQPackets >= kRxCoalesceTarget;
+  return dropped;
+}
+// 持锁从有界队列取出至多 maxPackets 帧；当整队 <= maxPackets 时 O(1) 整体摘出。
+mbuf_t rx_dequeue_locked(uint32_t maxPackets, uint32_t *outCount, uint32_t *outBytes, bool *morePending) {
+  if (!gRxQHead || !gRxQPackets || !maxPackets) {
+    if (outCount) *outCount = 0u;
+    if (outBytes) *outBytes = 0u;
+    if (morePending) *morePending = false;
+    return nullptr;
+  }
+  mbuf_t batch = gRxQHead;
+  uint32_t count = 0u, bytes = 0u;
+  if (gRxQPackets <= maxPackets) {
+    count = gRxQPackets;
+    bytes = gRxQBytes;
+    gRxQHead = gRxQTail = nullptr;
+    gRxQPackets = gRxQBytes = 0u;
+  } else {
+    mbuf_t last = nullptr;
+    while (gRxQHead && count < maxPackets) {
+      last = gRxQHead;
+      bytes += static_cast<uint32_t>(mbuf_pkthdr_len(last)) + 14u;
+      gRxQHead = mbuf_nextpkt(last);
+      count++;
+    }
+    if (last) mbuf_setnextpkt(last, nullptr);
+    if (!gRxQHead) gRxQTail = nullptr;
+    gRxQPackets -= count;
+    gRxQBytes = gRxQBytes >= bytes ? gRxQBytes - bytes : 0u;
+  }
+  if (outCount) *outCount = count;
+  if (outBytes) *outBytes = bytes;
+  if (morePending) *morePending = (gRxQPackets > 0u);
+  return batch;
+}
+void enqueue_rx_delivery(mbuf_t packets, mbuf_t tail, uint32_t count, uint32_t bytes) {
+  bool wake = false;
+  IOLockLock(gRxLock);
+  mbuf_t dropped = rx_enqueue_locked(packets, tail, count, bytes, &wake);
+  if (wake) IOLockWakeup(gRxLock, &gRxQPackets, true);
+  IOLockUnlock(gRxLock);
+  if (dropped) free_rx_list(dropped);
+}
 void flush_rx() {
   if (gRxHead) {
-    mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
+    mbuf_t packets = gRxHead, tail = gRxTail;
+    const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
     gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
-    struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
-    const uint64_t began = rx_now();
-#if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
-    const errno_t error = ifnet_input(gIf, packets, nullptr);
-    (void)inc;
-#else
-    const errno_t error = ifnet_input(gIf, packets, &inc);
-#endif
-    gRxTime.input += rx_now() - began;
-    gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
-    gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
-    if (error) { gRxErrors += count; gRxLastError = error; }
-    else {
-#if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
-      // IOEthernetInterface attaches a host-only Skywalk compat nexus (IFCAP_SKYWALK set without nx_netif_compat_receive), so
-      // dlil_input_sync skips dlil_input_stats_sync and leaves ifi_ipackets at 0 unless incremented here like if_output.
-      ifnet_stat_increment_in(gIf, count, bytes, 0);
-#endif
-      gRxFrames += count;
+    if (__atomic_load_n(&gRxDeliveryReady, __ATOMIC_ACQUIRE)) {
+      enqueue_rx_delivery(packets, tail, count, bytes);
+    } else {
+      deliver_rx_batch(packets, count, bytes);
     }
   }
   // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
@@ -511,9 +602,13 @@ void apply_rx_csum(mbuf_t m, const uint8_t *frame, size_t held, size_t length, u
 }
 void on_rx_packet_ex(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags) {
 #if SHENG_WIFI_ETHERNET
-  if (!gIf) gIf = sheng_ethernet_ifnet();
+  if (!gIf) {
+    ifnet_t ifp = sheng_ethernet_ifnet();
+    if (ifp) __atomic_store_n(&gIf, ifp, __ATOMIC_RELEASE);
+  }
 #endif
-  if (!gIf || length < 14) return;
+  ifnet_t ifp = __atomic_load_n(&gIf, __ATOMIC_ACQUIRE);
+  if (!ifp || length < 14) return;
   // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a chain (a frame larger
   // than one cluster, or no large cluster free): each buffer gets only what fits in it. Setting the whole length on the first one (as
   // before) let the stack read past that buffer's end (i469: a data abort in m_copydata reading across a page).
@@ -542,17 +637,17 @@ void on_rx_packet_ex(void *context, size_t length, nw_packet_reader reader, uint
   const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(m)); const size_t held = mbuf_len(m);
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
-  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, ifp);
   apply_rx_csum(m, frame, held, length, csum_flags);
   // Deliver inbound Ethernet frames to /dev/bpf before stripping the 14-byte header: ifnet_input() does not call
   // bpf_tap_in(), and macOS IPConfiguration's arp_client_detect() reads router ARP replies through /dev/bpf (without
   // this tap, RouterARPTimedOut stalls IPv4 publish and status-bar Wi-Fi sync for 60 s). Lock-free early return when idle.
-  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
+  bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
   gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
-  if (gRxPendingPackets >= 128) flush_rx();
+  if (gRxPendingPackets >= kRxDeliverMaxBatch) flush_rx();
 }
 void on_rx_packet(void *context, size_t length, nw_packet_reader reader) { on_rx_packet_ex(context, length, reader, 0u); }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
@@ -1278,6 +1373,60 @@ void autoJoin(void *, wait_result_t) {
   thread_terminate(current_thread());
 }
 
+// 独立 RX 投递内核线程：从有界队列取包投递给 ifnet_input，带自适应微聚批（交互小包 0 延迟，持续下载自动合并批次）。
+void rxDeliveryThread(void *, wait_result_t) {
+  thread_set_thread_name(current_thread(), "wifi-rx");
+  uint64_t coalesceTicks = 0, bulkWindowTicks = 0;
+  nanoseconds_to_absolutetime(400000ULL, &coalesceTicks);
+  nanoseconds_to_absolutetime(2000000ULL, &bulkWindowTicks);
+  uint64_t lastBulkAt = 0;
+  uint32_t lastBatchCount = 0;
+  for (;;) {
+    IOLockLock(gRxLock);
+    while (gRxQPackets == 0u) {
+      IOLockSleep(gRxLock, &gRxQPackets, THREAD_UNINT);
+    }
+    if (gRxQPackets < kRxCoalesceTarget && lastBatchCount >= kRxBulkTrigger) {
+      const uint64_t now = mach_absolute_time();
+      if (now - lastBulkAt <= bulkWindowTicks) {
+        const uint64_t deadline = now + coalesceTicks;
+        while (gRxQPackets < kRxCoalesceTarget && mach_absolute_time() < deadline) {
+          IOLockSleepDeadline(gRxLock, &gRxQPackets, deadline, THREAD_UNINT);
+        }
+      }
+    }
+    uint32_t count = 0u, bytes = 0u;
+    bool morePending = false;
+    mbuf_t batch = rx_dequeue_locked(kRxDeliverMaxBatch, &count, &bytes, &morePending);
+    IOLockUnlock(gRxLock);
+    if (batch) {
+      deliver_rx_batch(batch, count, bytes);
+      lastBatchCount = count;
+      if (count >= kRxBulkTrigger) lastBulkAt = mach_absolute_time();
+    }
+    if (morePending) thread_yield_to_preemption();
+  }
+}
+
+void start_rx_delivery() {
+  uint32_t rxAsync = 1u;
+  PE_parse_boot_argn("wifi-rx-async", &rxAsync, sizeof rxAsync);
+  if (!rxAsync) return;
+  gRxLock = IOLockAlloc();
+  if (!gRxLock) {
+    log(4, "wifi-net: rx delivery lock alloc failed; falling back to sync RX");
+    return;
+  }
+  thread_t rxThread = nullptr;
+  if (kernel_thread_start(rxDeliveryThread, nullptr, &rxThread) == KERN_SUCCESS) {
+    thread_deallocate(rxThread);
+    __atomic_store_n(&gRxDeliveryReady, true, __ATOMIC_RELEASE);
+    log(6, "wifi-net: async RX delivery thread started (cap=%u batch=%u)", kRxQueueMaxPackets, kRxDeliverMaxBatch);
+  } else {
+    log(4, "wifi-net: rx delivery thread start failed; falling back to sync RX");
+  }
+}
+
 }  // namespace
 
 // Rows for the board log (none before the network side started): what the receive path handed to the stack, the sizes of its
@@ -1287,8 +1436,8 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
   if (!gGrp) return 0;
   if (n < max) snprintf(rows[n++], 120, "frames %u refused %u/%d nobuf %u batches %u refills %u retries %u chained %u tx-refused %u", gRxFrames, gRxErrors,
                         gRxLastError, gRxNoBuffer, gRxBatches, gRxBulkAllocations, gRxAllocRetries, gRxChains, gTxRefused);
-  if (n < max) snprintf(rows[n++], 120, "batch 1:%u 2:%u 4:%u 8:%u 16:%u 32:%u 64:%u", gRxBatchSizes[0], gRxBatchSizes[1], gRxBatchSizes[2],
-                        gRxBatchSizes[3], gRxBatchSizes[4], gRxBatchSizes[5], gRxBatchSizes[6]);
+  if (n < max) snprintf(rows[n++], 120, "batch 1:%u 2:%u 4:%u 8:%u 16:%u 32:%u 64:%u qpeak %u qdrop %u", gRxBatchSizes[0], gRxBatchSizes[1], gRxBatchSizes[2],
+                        gRxBatchSizes[3], gRxBatchSizes[4], gRxBatchSizes[5], gRxBatchSizes[6], gRxQPeakPackets, gRxQDrops);
   if (!gRxProfile) return n;
   uint64_t alloc = 0, copy = 0, input = 0;
   absolutetime_to_nanoseconds(gRxTime.alloc, &alloc); absolutetime_to_nanoseconds(gRxTime.copy, &copy); absolutetime_to_nanoseconds(gRxTime.input, &input);
@@ -1329,6 +1478,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
+  start_rx_delivery();
   nw_wifi_set_events(&gEvents);
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
@@ -1352,6 +1502,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+  start_rx_delivery();
   nw_wifi_set_events(&gEvents);
   publish_registry("en0");
   // Unattended test credentials are used only with an explicit opt-in.

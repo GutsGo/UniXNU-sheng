@@ -1,0 +1,116 @@
+diff --git a/shim/src/lx_rt.c b/shim/src/lx_rt.c
+index 444bcc4..dab9044 100644
+--- a/shim/src/lx_rt.c
++++ b/shim/src/lx_rt.c
+@@ -416,7 +416,8 @@ int lx_pump(void) {
+     where(3, (const void *)w->func);
+     g_running_queue[g_nrunning] = w->queue; g_running_ticket[g_nrunning] = w->ticket;
+     g_running[g_nrunning++] = w; if (w->func) w->func(w); g_nrunning--;
+-    if (lx_now_ns() - work_started >= 4000000ULL) break;
++    /* 将单次 workqueue 时间片收紧到 2 ms，避免高吞吐 RX/TX 工作项长时间阻塞 wifiThread */
++    if (lx_now_ns() - work_started >= 2000000ULL) break;
+   }
+   g_depth--;
+   rcu_drain();
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+index 1b8927a..6b376d2 100644
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -341,8 +341,10 @@ static void clear_connection(unsigned state) {
+   sta_bulk_throughput_until_ms = 0;
+ }
+ static void promote_queued_scan_locked(void) {
++  /* 允许未关联或已稳定关联（NW_STA_UP）时提升排队扫描，仅在握手阶段（AUTH/ASSOC/KEYS）拦截 */
+   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
+-      !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
++      !radio.enabled || radio.pending ||
++      (status.state >= NW_STA_AUTH && status.state < NW_STA_UP)) return;
+   ui = queued_scan; memzero_explicit(&queued_scan, sizeof(queued_scan));
+   active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 20000;
+ }
+@@ -503,13 +505,14 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+   if (scan_waiting) {
+-    /* Never drop a targeted UI scan behind an unassociated all-band scan. */
+-    if (count && status.state < NW_STA_AUTH) {
++    /* 在未关联或已关联（NW_STA_UP）状态下，保留定向 UI 扫描（含 5GHz 列表扫描）到 queued_scan，
++     * 避免正在进行其它扫描时直接丢弃用户的 5GHz 频段扫描请求；握手阶段保持屏蔽。 */
++    if (count && (status.state < NW_STA_AUTH || status.state == NW_STA_UP)) {
+       if (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count) {
+         ui.ssid_length = length; memset(ui.ssid, 0, sizeof(ui.ssid)); if (length) memcpy(ui.ssid, ssid, length);
+         ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
+         active_scan_unscoped = false; scan_deadline = lx_now_ms() + 20000;
+-      } else if (active_scan_unscoped) {
++      } else if (active_scan_unscoped || status.state == NW_STA_UP) {
+         memzero_explicit(&queued_scan, sizeof(queued_scan)); queued_scan.operation = NW_CONTROL_SCAN_REQUEST;
+         queued_scan.ssid_length = length; if (length) memcpy(queued_scan.ssid, ssid, length);
+         queued_scan.scan_frequency_count = count; for (size_t i = 0; i < count; i++) queued_scan.scan_frequencies[i] = mhz[i];
+@@ -821,7 +824,8 @@ static void transmit(void) {
+     }
+     if (item.release) item.release(item.context);
+     if (item.copy) lx_free(item.copy);
+-    if (lx_now_ns() - started >= 4000000ULL) break;
++    /* 将单次 TX 批处理时间预算收紧到 2 ms，避免阻塞 RX 与 UI 线程调度 */
++    if (lx_now_ns() - started >= 2000000ULL) break;
+   }
+   if (sent_this_batch) {
+     lx_shared_spin_lock(&boundary_lock);
+diff --git a/tests/mainline_runtime_test.c b/tests/mainline_runtime_test.c
+index 1d0617a..c6fa415 100644
+--- a/tests/mainline_runtime_test.c
++++ b/tests/mainline_runtime_test.c
+@@ -359,6 +359,23 @@ static void scan_frequencies_reach_the_supplicant(void) {
+   assert(frequencies && length == 8 && get_unaligned_le32(frequencies) == 2437 && get_unaligned_le32(frequencies + 4) == 5180);
+   ssid = sent_scan_attribute(NW_CONTROL_ATTR_SSID, &length); assert(ssid && length == 6 && !memcmp(ssid, name, 6));
+   ticks += 20001; nw_mainline_run();
++  /* 已关联（NW_STA_UP）时，飞行中扫描期间到达的定向 5GHz 扫描也应排队并在当前扫描结束后立即提升执行。 */
++  const u32 five_g[] = {5180, 5745};
++  lx_shared_spin_lock(&boundary_lock); status.state = NW_STA_UP; lx_shared_spin_unlock(&boundary_lock);
++  assert(!nw_wifi_scan_frequencies(NULL, 0, two, 1)); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
++  assert(scan_waiting && !active_scan_unscoped);
++  assert(!nw_wifi_scan_frequencies(NULL, 0, five_g, ARRAY_SIZE(five_g)));
++  event(NW_CONTROL_SCAN_DONE, 0, NULL);
++  assert(scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST);
++  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
++  frequencies = sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length);
++  assert(frequencies && length == 8 && get_unaligned_le32(frequencies) == 5180 && get_unaligned_le32(frequencies + 4) == 5745);
++  event(NW_CONTROL_SCAN_DONE, 0, NULL);
++  /* 握手阶段（NW_STA_AUTH）仍应拦截扫描排队，防止干扰关联。 */
++  lx_shared_spin_lock(&boundary_lock); status.state = NW_STA_AUTH; scan_waiting = true; active_scan_unscoped = true; lx_shared_spin_unlock(&boundary_lock);
++  assert(!nw_wifi_scan_frequencies(NULL, 0, five_g, ARRAY_SIZE(five_g)));
++  assert(queued_scan.operation == 0);
++  lx_shared_spin_lock(&boundary_lock); scan_waiting = false; active_scan_unscoped = false; clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
+   /* All 64 frequencies reach the supplicant; 65 are refused so the caller scans every band instead. */
+   u32 max_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX];
+   for (unsigned i = 0; i < ARRAY_SIZE(max_freqs); i++) max_freqs[i] = 2412 + 5 * (i % 13) + (i >= 13 ? 2768 + 20 * (i - 13) : 0);
+diff --git a/tests/runtime_test.c b/tests/runtime_test.c
+index ffdac88..2a721fb 100644
+--- a/tests/runtime_test.c
++++ b/tests/runtime_test.c
+@@ -287,7 +287,7 @@ int main(void) {
+   INIT_WORK(&work, busy_work); INIT_DELAYED_WORK(&timer, timer_work);
+   lx_queue_delayed(&timer, 3); assert(lx_next_wait_ms(1000) == 3);
+   lx_queue_work(&work); assert(lx_next_wait_ms(1000) == 0);
+-  u64 start = ticks; lx_pump(); assert(work_calls == 4 && ticks - start == 4);
++  u64 start = ticks; lx_pump(); assert(work_calls == 2 && ticks - start == 2);
+   assert(lx_next_wait_ms(1000) == 0);
+   while (lx_next_wait_ms(1000) == 0) lx_pump();
+   assert(work_calls == 9 && timer_calls == 1 && timer_at - start <= 4);
+diff --git a/tools/patches/ath12k-fast-scan-no-11d.patch b/tools/patches/ath12k-fast-scan-no-11d.patch
+index 80e2bce..424abab 100644
+--- a/tools/patches/ath12k-fast-scan-no-11d.patch
++++ b/tools/patches/ath12k-fast-scan-no-11d.patch
+@@ -49,10 +49,10 @@ Subject: [PATCH] wifi: ath12k: disable per-scan 11d stall, tune scan dwell, and
+  	arg->scan_req_id = 1;
+  	arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
+ -	arg->dwell_time_active = 50;
+-+	arg->dwell_time_active = 30;
+++	arg->dwell_time_active = 45;
+  	arg->dwell_time_active_2g = 0;
+ -	arg->dwell_time_passive = 150;
+-+	arg->dwell_time_passive = 105;
+++	arg->dwell_time_passive = 145;
+  	arg->dwell_time_active_6g = 70;
+  	arg->dwell_time_passive_6g = 70;
+ -	arg->min_rest_time = 50;
