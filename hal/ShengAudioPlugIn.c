@@ -15,7 +15,9 @@
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -46,6 +48,13 @@ static io_connect_t gConnect;
 static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
+// 麦克风采集按需启停状态：避免仅播放音视频（WriteMix）时无条件拉起 ADSP 采集并误点亮隐私绿灯。
+static _Atomic(uint64_t) gLastReadInputHost = 0;
+static _Atomic(UInt32) gInputWanted = 0;
+static bool gInputRunning = false;
+static dispatch_queue_t gMicQueue;
+static dispatch_source_t gMicWakeSource;
+static dispatch_source_t gMicIdleTimer;
 static _Atomic(Float32) gVolume = 1.0f;   // the volume control's scalar (slider position)
 static _Atomic(Float32) gInVolume = SHENG_AUDIO_MIC_DEFAULT_SCALAR;   // microphone input gain scalar (0.75 = 0 dB)
 static _Atomic(UInt32) gMuted = 0;   // output mute control (0 = unmuted, 1 = muted)
@@ -94,7 +103,93 @@ static int connectService(void) {
     setHostClock();
     return 0;
 }
+#ifdef SHENG_AUDIO_HAL_TEST_CALL
+static kern_return_t call(uint32_t selector) {return SHENG_AUDIO_HAL_TEST_CALL(selector);}
+#else
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
+#endif
+
+static uint64_t micIdleTimeoutTicks(void) {
+    // 无 ReadInput 超过 1.5 秒后自动停止麦克风采集并熄灭隐私绿灯。
+    const Float64 ticksPerSec = gHostTicksPerFrame > 0.0 ? gHostTicksPerFrame * kRate : 24000000.0;
+    return (uint64_t)(ticksPerSec * 1.5);
+}
+
+static void micDisarmIdleTimerLocked(void) {
+    if (gMicIdleTimer) dispatch_source_set_timer(gMicIdleTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+}
+
+static void micArmIdleTimerLocked(void) {
+    if (gMicIdleTimer) {
+        dispatch_source_set_timer(gMicIdleTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                                  500 * NSEC_PER_MSEC,
+                                  50 * NSEC_PER_MSEC);
+    }
+}
+
+static void micApplyStartLocked(void) {
+    if (gIoUsers == 0 || !atomic_load_explicit(&gInputWanted, memory_order_acquire) || gInputRunning) return;
+    if (call(ShengAudioStartInput) == KERN_SUCCESS) {
+        gInputRunning = true;
+        micArmIdleTimerLocked();
+    } else {
+        atomic_store_explicit(&gInputWanted, 0u, memory_order_release);
+    }
+}
+
+static void micCheckIdleLocked(uint64_t now) {
+    if (!gInputRunning) {
+        micDisarmIdleTimerLocked();
+        return;
+    }
+    const uint64_t last = atomic_load_explicit(&gLastReadInputHost, memory_order_seq_cst);
+    const bool timedOut = (gIoUsers == 0) || (now > last && (now - last) >= micIdleTimeoutTicks());
+    if (!timedOut) return;
+    call(ShengAudioStopInput);
+    gInputRunning = false;
+    micDisarmIdleTimerLocked();
+    atomic_store_explicit(&gInputWanted, 0u, memory_order_seq_cst);
+    // 防止在关闭窗口内刚到达新的 ReadInput 而丢失唤醒。
+    if (gIoUsers > 0 && atomic_load_explicit(&gLastReadInputHost, memory_order_seq_cst) != last) {
+        if (atomic_exchange_explicit(&gInputWanted, 1u, memory_order_seq_cst) == 0u && gMicWakeSource)
+            dispatch_source_merge_data(gMicWakeSource, 1);
+    }
+}
+
+static void ensureMicControllerLocked(void) {
+    if (gMicQueue) return;
+    gMicQueue = dispatch_queue_create("org.unixnu.sheng.audio.mic", DISPATCH_QUEUE_SERIAL);
+    if (!gMicQueue) return;
+    gMicWakeSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_OR, 0, 0, gMicQueue);
+    if (gMicWakeSource) {
+        dispatch_source_set_event_handler(gMicWakeSource, ^{
+            pthread_mutex_lock(&gLock);
+            micApplyStartLocked();
+            pthread_mutex_unlock(&gLock);
+        });
+        dispatch_resume(gMicWakeSource);
+    }
+    gMicIdleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gMicQueue);
+    if (gMicIdleTimer) {
+        dispatch_source_set_timer(gMicIdleTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_event_handler(gMicIdleTimer, ^{
+            pthread_mutex_lock(&gLock);
+            micCheckIdleLocked(mach_absolute_time());
+            pthread_mutex_unlock(&gLock);
+        });
+        dispatch_resume(gMicIdleTimer);
+    }
+}
+
+// 实时音频 I/O 线程无锁请求开启麦克风采集：仅在状态从 0->1 跃迁时唤醒后台控制队列。
+static void micRequestFromIO(uint64_t host) {
+    atomic_store_explicit(&gLastReadInputHost, host, memory_order_seq_cst);
+    if (!atomic_load_explicit(&gInputWanted, memory_order_seq_cst) &&
+        atomic_exchange_explicit(&gInputWanted, 1u, memory_order_seq_cst) == 0u) {
+        if (gMicWakeSource) dispatch_source_merge_data(gMicWakeSource, 1);
+    }
+}
 
 // CoreAudio's host clock frequency is a constant of 24 MHz (Apple's timer) that its IO clock and IO thread read directly; this board's timer
 // runs at 19.2 MHz, so the audio server's IO cycles came 25 % late (i546), and each recording fell silent from about 1.0 to 1.8 s until its
@@ -715,7 +810,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             setHostClock();   // again: the shared page may have been read back from disk since
             if (call(ShengAudioStartOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
-                call(ShengAudioStartInput);
+                // 不在 StartIO 无条件启动麦克风，改为在 DoIOOperation(ReadInput) 真正读入时按需拉起。
+                atomic_store_explicit(&gLastReadInputHost, 0, memory_order_release);
+                atomic_store_explicit(&gInputWanted, 0u, memory_order_release);
+                gInputRunning = false;
+                ensureMicControllerLocked();
                 const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
                 gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
                 gZeroSeed++;
@@ -730,7 +829,15 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    if (gIoUsers && --gIoUsers == 0) {call(ShengAudioStopOutput); call(ShengAudioStopInput);}
+    if (gIoUsers && --gIoUsers == 0) {
+        call(ShengAudioStopOutput);
+        const UInt32 hadWant = atomic_exchange_explicit(&gInputWanted, 0u, memory_order_acq_rel);
+        if (gInputRunning || hadWant) {
+            call(ShengAudioStopInput);
+            gInputRunning = false;
+        }
+        micDisarmIdleTimerLocked();
+    }
     pthread_mutex_unlock(&gLock);
     return 0;
 }
@@ -845,6 +952,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
+        micRequestFromIO(host);
         // Frames the service has not captured yet read as silence, not as what the ring held one turn earlier; such reads are counted.
         const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;

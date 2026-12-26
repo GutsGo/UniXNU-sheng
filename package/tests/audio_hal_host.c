@@ -3,6 +3,15 @@
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdint.h>
+
+static unsigned testCallCounts[4];
+static int testCallFailSelector = -1;
+static int testHalCall(uint32_t selector) {
+    if (selector < 4u) testCallCounts[selector]++;
+    return (int)selector == testCallFailSelector ? -1 : 0;
+}
+#define SHENG_AUDIO_HAL_TEST_CALL testHalCall
 #include "../../hal/ShengAudioPlugIn.c"
 
 static unsigned storageReads, storageWrites, notifications;
@@ -238,5 +247,85 @@ int main(void) {
         assert(gain() == 1.0f);
         assert(SetPropertyData(NULL, kMute, 0, &ma, 0, NULL, sizeof(UInt32) - 1, &mv) == kAudioHardwareBadPropertySizeError);
     }
-    puts("PASS actual HAL retired xseq read-only CFNumber 0, zero-write compatibility, nonzero/malformed rejection, stored modes 0..3 ignored without storage/notifications, -72 dB system volume, native mute control and exact mute; no device opened");
+
+    // 按需麦克风采集测试：仅播放（StartIO + WriteMix）不得拉起 ShengAudioStartInput；
+    // 只有真正发生 ReadInput 时才启动采集，静默超时 1.5s 或 StopIO 后自动关闭。
+    {
+        static int16_t dummyOut[SHENG_AUDIO_RING_FRAMES * 2];
+        static int16_t dummyIn[SHENG_AUDIO_RING_FRAMES];
+        gOut = dummyOut;
+        gIn = dummyIn;
+        gHostTicksPerFrame = 500.0; // 24 MHz / 48 kHz
+        gControl->out_anchor_host = 0;
+        gControl->state = ShengAudioOutputReady | ShengAudioInputReady;
+        memset(testCallCounts, 0, sizeof testCallCounts);
+        testCallFailSelector = -1;
+
+        assert(!StartIO(NULL, kDevice, 1));
+        assert(gIoUsers == 1);
+        assert(testCallCounts[ShengAudioStartOutput] == 1);
+        assert(testCallCounts[ShengAudioStartInput] == 0);
+        assert(!gInputRunning && atomic_load(&gInputWanted) == 0u);
+
+        // 仅播视频（WriteMix）不会触发麦克风采集。
+        Float32 mixBuf[64] = {0};
+        AudioServerPlugInIOCycleInfo ioInfo = {0};
+        ioInfo.mOutputTime.mSampleTime = 480;
+        assert(!DoIOOperation(NULL, kDevice, kOutStream, 1, kAudioServerPlugInIOOperationWriteMix, 32, &ioInfo, mixBuf, NULL));
+        pthread_mutex_lock(&gLock);
+        micApplyStartLocked();
+        pthread_mutex_unlock(&gLock);
+        assert(testCallCounts[ShengAudioStartInput] == 0 && !gInputRunning);
+
+        // 停止仅播放会话时也不应多余调用 ShengAudioStopInput。
+        assert(!StopIO(NULL, kDevice, 1));
+        assert(gIoUsers == 0);
+        assert(testCallCounts[ShengAudioStopOutput] == 1);
+        assert(testCallCounts[ShengAudioStopInput] == 0);
+
+        // 新会话中真正发生 ReadInput 时，通过真实 GCD 队列按需异步启动麦克风采集。
+        assert(!StartIO(NULL, kDevice, 2));
+        Float32 inBuf[32] = {0};
+        ioInfo.mInputTime.mSampleTime = 480;
+        const uint64_t t0 = 100000000ULL;
+        micRequestFromIO(t0);
+        dispatch_sync(gMicQueue, ^{});
+        pthread_mutex_lock(&gLock);
+        assert(testCallCounts[ShengAudioStartInput] == 1 && gInputRunning);
+        // 运行期间再次 ReadInput 不重复调用 StartInput。
+        micRequestFromIO(t0 + 1000000ULL);
+        pthread_mutex_unlock(&gLock);
+        dispatch_sync(gMicQueue, ^{});
+        pthread_mutex_lock(&gLock);
+        assert(testCallCounts[ShengAudioStartInput] == 1 && gInputRunning);
+        // 未到 1.5s 超时不应停止。
+        micCheckIdleLocked(t0 + 1000000ULL + micIdleTimeoutTicks() - 1ULL);
+        assert(testCallCounts[ShengAudioStopInput] == 0 && gInputRunning);
+        // 超过 1.5s 无 ReadInput 自动停止并复位，支持后续再次按需启动。
+        micCheckIdleLocked(t0 + 1000000ULL + micIdleTimeoutTicks());
+        assert(testCallCounts[ShengAudioStopInput] == 1 && !gInputRunning && atomic_load(&gInputWanted) == 0u);
+        pthread_mutex_unlock(&gLock);
+
+        // 再次真正通过 DoIOOperation(ReadInput) 触发二次启动，并在 StopIO 时一并停止。
+        assert(!DoIOOperation(NULL, kDevice, kInStream, 2, kAudioServerPlugInIOOperationReadInput, 32, &ioInfo, inBuf, NULL));
+        dispatch_sync(gMicQueue, ^{});
+        pthread_mutex_lock(&gLock);
+        assert(testCallCounts[ShengAudioStartInput] == 2 && gInputRunning);
+        pthread_mutex_unlock(&gLock);
+        assert(!StopIO(NULL, kDevice, 2));
+        assert(testCallCounts[ShengAudioStopInput] == 2 && !gInputRunning && atomic_load(&gInputWanted) == 0u);
+
+        // StartInput 失败时复位 gInputWanted 允许下次重试。
+        assert(!StartIO(NULL, kDevice, 3));
+        testCallFailSelector = ShengAudioStartInput;
+        micRequestFromIO(t0);
+        dispatch_sync(gMicQueue, ^{});
+        pthread_mutex_lock(&gLock);
+        assert(!gInputRunning && atomic_load(&gInputWanted) == 0u);
+        pthread_mutex_unlock(&gLock);
+        testCallFailSelector = -1;
+        assert(!StopIO(NULL, kDevice, 3));
+        dispatch_sync(gMicQueue, ^{});
+    }
+    puts("PASS actual HAL retired xseq read-only CFNumber 0, zero-write compatibility, nonzero/malformed rejection, stored modes 0..3 ignored without storage/notifications, -72 dB system volume, native mute control, demand-driven mic input and exact mute; no device opened");
 }
