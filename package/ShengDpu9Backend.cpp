@@ -1226,8 +1226,13 @@ static void dpu9Stop(void *ctx) {
 
 static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
     auto *st = static_cast<const Dpu9State *>(ctx);
+    if (!st) return false;
     sm8550_dpu9::rm::Plan plan{};
-    return st && validateAndPlan(*st, layers, layerCount, plan);
+    // 持锁校验启动/UBWC/拓扑状态，避免与 dpu9Start/dpu9Stop 发生数据竞争
+    hwLock();
+    const bool ok = validateAndPlan(*st, layers, layerCount, plan);
+    hwUnlock();
+    return ok;
 }
 
 static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers,
@@ -1394,18 +1399,22 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
 
 static uint32_t dpu9FrameCounter(void *ctx) {
     auto *st = static_cast<const Dpu9State *>(ctx);
-    if (!st || !st->started || st->blanked || !st->io.rdMdp) return 0u;
+    if (!st) return 0u;
+    // 持锁读取 blanked 与 INTF 帧计数寄存器，避免与 dpu9Blank/时钟门控并发触发未开时钟 MMIO 读取
+    hwLock();
+    if (!st->started || st->blanked || !st->io.rdMdp) { hwUnlock(); return 0u; }
     const uint32_t en1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfTimingEn);
-    if ((en1 & 1u) == 0u) return 0u;
+    if ((en1 & 1u) == 0u) { hwUnlock(); return 0u; }
     const uint32_t fc1 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf1Base + kIntfFrameCount);
+    uint32_t result = fc1;
     if (st->topo.mixers >= 2u) {
         const uint32_t en2 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf2Base + kIntfTimingEn);
-        if ((en2 & 1u) == 0u) return 0u;
+        if ((en2 & 1u) == 0u) { hwUnlock(); return 0u; }
         const uint32_t fc2 = st->io.rdMdp(st->io.cookie, sm8550_dpu9::kIntf2Base + kIntfFrameCount);
-        if (!fc1 || !fc2) return 0u;
-        return (int32_t(fc2 - fc1) >= 0) ? fc1 : fc2;
+        result = (!fc1 || !fc2) ? 0u : ((int32_t(fc2 - fc1) >= 0) ? fc1 : fc2);
     }
-    return fc1;
+    hwUnlock();
+    return result;
 }
 
 static void dpu9ReserveScanout(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count) {
@@ -1451,16 +1460,20 @@ static uint32_t dpu9GetRefreshRate(void *ctx) {
 static bool dpu9ScheduleVfpDcs(void *ctx, const uint8_t *packet, uint32_t length, uint32_t flags) {
     (void)flags;
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st || !st->started || !packet || !length || length > 256u) return false;
+    if (!st || !packet || !length || length > 256u) return false;
+    // 持锁保护 blanked 检查与 DSI_DMA_SCHEDULE_CTRL 写操作
+    hwLock();
+    if (!st->started) { hwUnlock(); return false; }
     const uint32_t sched = sm8550_dpu9::computeVfpDcsSchedule(kNt36532eVpw, kNt36532eVbp,
                                                               st->topo.height, !st->blanked);
-    if (!sched) return false;
+    if (!sched) { hwUnlock(); return false; }
     for (unsigned d = 0; d < st->topo.mixers && d < 2u; ++d) {
         st->io.wrDsi(st->io.cookie, d, kDsiDmaSchedCtrl, sched);
     }
     st->io.barrier(st->io.cookie);
     st->lastDsiSched = sched;
     ++st->vfpDcsCount;
+    hwUnlock();
     return true;
 }
 
