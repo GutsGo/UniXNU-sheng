@@ -176,6 +176,103 @@ static inline int sheng_render_workload_update(
     return st->active ? 1 : 0;
 }
 
+/* Daily development / all-core CPU compute workload detector.
+ *
+ * Desktop Electron/Chromium/IDE apps (e.g. VS Code, Antigravity, Chrome) submit Metal
+ * frames continuously (~20-28% GPU busy) as non-WindowServer GPU clients, crossing
+ * sheng_render_workload_update's 25% entry / 20% hold thresholds while Prime X3 runs
+ * compiler/build threads (prime_is_render == 0). That otherwise parks cpu6 (0xBF) and
+ * caps d0 (1344 MHz) & d1 (2054 MHz) across an entire build.
+ *
+ * Modes (boot-arg `cpufreq-dev-mode`, live sysctl `kern.unixnu_dev_mode`):
+ *   0 = off   (original game-biased behavior)
+ *   1 = auto  (default: detect sustained all-core compute when prime_is_render == 0 and
+ *              gpu_busy_pm < 320, releasing gold_shed & framing caps without affecting
+ *              1T CPU-bound 3D games [prime_is_render == 1] or GPU-heavy 3D games
+ *              [gpu_busy_pm >= 350])
+ *   2 = force (workstation mode: always suppress game framing caps & gold_shed;
+ *              silicon thermal curves and HW LMh remain active) */
+#define SHENG_DEV_MODE_OFF   0u
+#define SHENG_DEV_MODE_AUTO  1u
+#define SHENG_DEV_MODE_FORCE 2u
+#define SHENG_DEV_MODE_MAX   2u
+
+struct sheng_dev_compute_state {
+    uint8_t active;
+    uint64_t enter_ns;
+    uint64_t hold_ns;
+};
+
+static inline int sheng_dev_compute_update(
+    struct sheng_dev_compute_state *st,
+    unsigned dev_mode,
+    int prime_is_render,
+    uint32_t gpu_busy_pm,
+    uint32_t d0_busy_pm,
+    unsigned d1_hot_cores,
+    uint32_t d1_sum_busy_pm,
+    uint32_t d2_busy_pm,
+    uint64_t dt_ns)
+{
+    if (!st || dev_mode == SHENG_DEV_MODE_OFF) {
+        if (st) {
+            st->active = 0u;
+            st->enter_ns = 0ull;
+            st->hold_ns = 0ull;
+        }
+        return 0;
+    }
+    if (dev_mode >= SHENG_DEV_MODE_FORCE) {
+        st->active = 1u;
+        st->enter_ns = 0ull;
+        st->hold_ns = 2000000000ull;
+        return 1;
+    }
+    /* Real 1T CPU-bound 3D game (Prime X3 running GPU render thread) or heavy 3D GPU load
+     * (>= 35% GPU busy): exit immediately so gaming protection has zero latency. */
+    if (prime_is_render || gpu_busy_pm >= 350u) {
+        st->active = 0u;
+        st->enter_ns = 0ull;
+        st->hold_ns = 0ull;
+        return 0;
+    }
+    const int enter_sat = (gpu_busy_pm < 320u) &&
+        (d2_busy_pm >= 750u) &&
+        (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2200u) &&
+        (d0_busy_pm >= 600u);
+    const int hold_sat = (gpu_busy_pm < 320u) &&
+        (d1_hot_cores >= 2u || d1_sum_busy_pm >= 1600u) &&
+        (d0_busy_pm >= 350u || d2_busy_pm >= 600u);
+
+    if (!st->active) {
+        if (enter_sat) {
+            if (dt_ns >= 250000000ull - st->enter_ns) {
+                st->active = 1u;
+                st->enter_ns = 0ull;
+                st->hold_ns = 2000000000ull;
+                return 1;
+            }
+            st->enter_ns += dt_ns;
+        } else {
+            st->enter_ns = st->enter_ns > dt_ns ? st->enter_ns - dt_ns : 0ull;
+        }
+        return 0;
+    }
+
+    if (hold_sat) {
+        st->hold_ns = 2000000000ull;
+        return 1;
+    }
+    if (st->hold_ns > dt_ns) {
+        st->hold_ns -= dt_ns;
+        return 1;
+    }
+    st->active = 0u;
+    st->enter_ns = 0ull;
+    st->hold_ns = 0ull;
+    return 0;
+}
+
 /* Sustained GPU-bound gaming detector for CPU/L3 efficiency-knee thermal-budget sharing.
  *
  * Engages ONLY when a sustained non-WindowServer GPU renderer is truly GPU-bound (render_framing != 0,

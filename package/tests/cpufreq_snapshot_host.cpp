@@ -2827,6 +2827,111 @@ static int brightSavePolicyTest() {
     return 0;
 }
 
+static int devComputeModeTest() {
+    const unsigned d0L[] = {16, 40, 64, 72, 80, 105};       // 307.2, 768, 1228.8, 1382.4, 1536, 2016 MHz
+    const unsigned d1L[] = {26, 73, 114, 121, 128, 146};    // 499.2, 1401.6, 2188.8, 2323.2, 2457.6, 2803.2 MHz
+    const unsigned d2L[] = {44, 78, 116, 134, 145, 154};    // 844.8, 1497.6, 2227.2, 2572.8, 2784, 2956.8 MHz
+    auto setup = [&]() {
+        cleanup();
+        initWindows();
+        for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
+        gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
+        gWindows[0][0x20 / 4] = 105;
+        for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
+        gWindows[1][0x100 / 4 + 6] = lutRow(d1L[5]);
+        gWindows[1][0x20 / 4] = 146;
+        for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
+        gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);
+        gWindows[2][0x100 / 4 + 7] = lutRow(166);
+        gWindows[2][0x20 / 4] = 134; // d2 HW-clipped to verify dev/compute still keeps cpu6/d0/d1 uncapped
+        std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+        std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+        std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+        native_thermal_info[0] = 2;
+        native_thermal_info[1] = 1;
+        for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 88000;
+        gThermalPressureLevel = 0;
+        gThermalMemMc = kThermalNone;
+        gAdrenoSubmitExtra = 0;
+        armcpu_cpu_init_completed = 1;
+        gRecCoreCalls.store(0u, std::memory_order_relaxed);
+        gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
+        gRecCoreSawLockHeld.store(false, std::memory_order_relaxed);
+        configure(4, 0, 0, 1, 0, 0, 0, 0);
+        sheng_cpufreq_probe();
+    };
+    auto runN = [&](std::array<uint32_t, 8> busy, unsigned n) {
+        gBusySchedule.assign(n, busy);
+        gSleepCalls = 0;
+        gSleepGated = false;
+        try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+        return snapshot();
+    };
+
+    // 1. Auto dev/compute mode with Electron/IDE Metal client (has_gpu_render=1, gpu_busy=250 pm,
+    //    prime_role=1 [compiler on X3, NOT GPU render]): initially framing triggers, then after 250 ms
+    //    (~32 active ticks @ 8 ms) dev_active latches to 1 -> restores 0xFF (all 8 cores), d0=2016, d1=2803.2 MHz!
+    setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(1u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 250u;
+    gIncrementSubmitOnSleep = true;
+    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 45);
+    CHECK(lineFor(text, "version=").find("dev_mode=1 dev_active=1") != std::string::npos);
+    CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+
+    // 2. Switching directly from active dev/compute into a real 1T 3D game (prime_role=3):
+    //    immediately clears dev_active=0 and engages gold_shed=1 (0xbf) + d0/d1 gaming caps!
+    setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(1u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 250u;
+    gOnSleepStep = [](size_t step) {
+        if (step == 40) {
+            CHECK(gLastRecCoreMask.load(std::memory_order_relaxed) == SHENG_CPU_MASK_ALL);
+            gHostPrimeRole.store(3u, std::memory_order_relaxed);
+        }
+    };
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 55);
+    gOnSleepStep = nullptr;
+    CHECK(lineFor(text, "version=").find("dev_mode=1 dev_active=0") != std::string::npos);
+    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1382400 || field(lineFor(text, "d0 "), "vote_khz") <= 1536000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2188800);
+
+    // 3. Runtime sysctl control API: mode=2 (force-dev) suppresses gold_shed even with prime_role=3 & gpu=350;
+    //    mode=0 (off) restores upstream game-biased shedding; invalid values return -2.
+    setup();
+    CHECK(sheng_cpufreq_dev_mode_control(0, 0) == 1);
+    CHECK(sheng_cpufreq_dev_mode_control(1, -1) == -2 && sheng_cpufreq_dev_mode_control(1, 3) == -2);
+    CHECK(sheng_cpufreq_dev_mode_control(1, 2) == 0 && sheng_cpufreq_dev_mode_control(0, 0) == 2);
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 350u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 16);
+    CHECK(lineFor(text, "version=").find("dev_mode=2 dev_active=1") != std::string::npos);
+    CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+
+    CHECK(sheng_cpufreq_dev_mode_control(1, 0) == 0 && sheng_cpufreq_dev_mode_control(0, 0) == 0);
+    gHostPrimeRole.store(1u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 250u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 45);
+    CHECK(lineFor(text, "version=").find("dev_mode=0 dev_active=0") != std::string::npos);
+    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
+
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    gIncrementSubmitOnSleep = false;
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2855,6 +2960,7 @@ int main(int argc, char **argv) {
     else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
     else if (scenario == "panel-off-park") result = panelOffParkTest();
     else if (scenario == "bright-save-policy") result = brightSavePolicyTest();
+    else if (scenario == "dev-compute-mode") result = devComputeModeTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

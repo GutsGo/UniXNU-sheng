@@ -194,8 +194,8 @@ ramdisk_max_bytes = 199229440
 "vmm-present" = 1
 # The kernel is built with CONFIG_VNODES=1024 (xsmall), so desiredvnodes clips to 1024; the desktop keeps about 1950 vnodes live and
 # vnode jetsam then kills daemons several times a second. XNU reads this value before it clips.
-# 32768 saves ~110-180 MiB wired while staying well above desktop ~2k-30k active vnodes.
-"kern.maxvnodes" = 32768
+# 65536 keeps large dev/build trees (Gradle, CocoaPods, node_modules) from thrashing vnode cache while staying modest in wired RAM.
+"kern.maxvnodes" = 65536
 
 
 

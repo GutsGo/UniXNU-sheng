@@ -656,6 +656,7 @@ extern int sheng_display_standby_control(int set, int value) __attribute__((weak
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_dev_mode_control(int set, int value) __attribute__((weak_import));
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
@@ -777,6 +778,21 @@ static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
 static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
+
+static int unixnu_dev_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_dev_mode_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_dev_mode_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_dev_mode_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_dev_mode[] BDE_DC = "Dev/compute all-core governor mode (0=off, 1=auto, 2=force-dev)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dev_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dev_mode, "I", d_dev_mode);
 
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
