@@ -610,23 +610,26 @@ static void test_dev_compute_policy(void)
     assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_FORCE, 1, 500u, 100u, 0u, 0u, 100u, 10000000ull) == 1);
     assert(st.active == 1u);
 
-    /* Mode 1 (auto): Electron/Chrome desktop GPU (~24% busy) + all-core compile (prime_is_render=0)
-     * debounces for 250 ms (25 x 10 ms) before activating. */
+    /* Mode 1 (auto): 3K@120Hz desktop/Electron/Ghostty GPU (~39% busy at low DCVS) + 5-big-core
+     * compile (even with E-cores idle at 40 pm) debounces for 250 ms (25 x 10 ms) before activating,
+     * and tolerates brief single-tick Metal prime_is_render blips without resetting enter_ns. */
     st.active = 0u;
+    st.prime_render_duty = 0u;
     st.enter_ns = 0ull;
     st.hold_ns = 0ull;
     for (int i = 0; i < 24; ++i) {
-        assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 240u, 900u, 3u, 2900u, 950u, 10000000ull) == 0);
+        const int brief_render = (i == 10) ? 1 : 0;
+        assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, brief_render, 390u, 40u, 4u, 3800u, 950u, 10000000ull) == 0);
     }
-    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 240u, 900u, 3u, 2900u, 950u, 10000000ull) == 1);
+    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 390u, 40u, 4u, 3800u, 950u, 10000000ull) == 1);
     assert(st.active == 1u && st.hold_ns == 2000000000ull);
 
     /* Holds smoothly across brief 1.5 s link/I/O pauses, then exits cleanly after 2.0 s idle. */
     for (int i = 0; i < 15; ++i) {
         assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 100u, 100u, 0u, 200u, 100u, 100000000ull) == 1);
     }
-    /* Refresh hold when moderate multi-core build work resumes. */
-    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 240u, 400u, 2u, 1700u, 500u, 100000000ull) == 1);
+    /* Refresh hold when moderate multi-core build work resumes (39% desktop GPU). */
+    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 390u, 400u, 2u, 1700u, 500u, 100000000ull) == 1);
     assert(st.hold_ns == 2000000000ull);
     for (int i = 0; i < 19; ++i) {
         assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 50u, 50u, 0u, 100u, 50u, 100000000ull) == 1);
@@ -634,20 +637,26 @@ static void test_dev_compute_policy(void)
     assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 50u, 50u, 0u, 100u, 50u, 100000000ull) == 0);
     assert(st.active == 0u);
 
-    /* Re-enter dev/compute mode, then verify ZERO-latency immediate exit when a real 1T game (prime_is_render=1)
-     * or heavy 3D GPU game (gpu_busy_pm >= 350) starts! */
+    /* Re-enter dev/compute mode, then verify:
+     * (a) single-tick desktop prime_is_render blip stays active,
+     * (b) sustained 1T game (4 ticks ~32 ms of prime_is_render=1) exits cleanly,
+     * (c) heavy 3D GPU game (gpu_busy_pm >= 520) exits immediately on first tick! */
     for (int i = 0; i < 25; ++i) {
-        (void)sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 240u, 900u, 3u, 2900u, 950u, 10000000ull);
+        (void)sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 390u, 900u, 3u, 2900u, 950u, 10000000ull);
     }
     assert(st.active == 1u);
+    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 1, 200u, 900u, 3u, 2900u, 950u, 10000000ull) == 1);
+    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 1, 200u, 900u, 3u, 2900u, 950u, 10000000ull) == 1);
+    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 1, 200u, 900u, 3u, 2900u, 950u, 10000000ull) == 1);
     assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 1, 200u, 900u, 3u, 2900u, 950u, 10000000ull) == 0);
     assert(st.active == 0u && st.hold_ns == 0ull);
 
+    st.prime_render_duty = 0u;
     for (int i = 0; i < 25; ++i) {
-        (void)sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 240u, 900u, 3u, 2900u, 950u, 10000000ull);
+        (void)sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 390u, 900u, 3u, 2900u, 950u, 10000000ull);
     }
     assert(st.active == 1u);
-    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 350u, 900u, 3u, 2900u, 950u, 10000000ull) == 0);
+    assert(sheng_dev_compute_update(&st, SHENG_DEV_MODE_AUTO, 0, 520u, 900u, 3u, 2900u, 950u, 10000000ull) == 0);
     assert(st.active == 0u && st.hold_ns == 0ull);
 }
 

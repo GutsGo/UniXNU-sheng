@@ -2869,13 +2869,13 @@ static int devComputeModeTest() {
         return snapshot();
     };
 
-    // 1. Auto dev/compute mode with Electron/IDE Metal client (has_gpu_render=1, gpu_busy=250 pm,
-    //    prime_role=1 [compiler on X3, NOT GPU render]): initially framing triggers, then after 250 ms
-    //    (~32 active ticks @ 8 ms) dev_active latches to 1 -> restores 0xFF (all 8 cores), d0=2016, d1=2803.2 MHz!
+    // 1. Auto dev/compute mode with 3K@120Hz desktop/Electron/Ghostty Metal client (has_gpu_render=1,
+    //    gpu_busy=390 pm at low DCVS, prime_role=1): after 250 ms (~32 active ticks @ 8 ms) dev_active
+    //    latches to 1 even when E-cores are light and 5 big cores saturate -> restores 0xFF, d1=2803.2 MHz!
     setup();
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(1u, std::memory_order_relaxed);
-    sheng_gpu_busy_pm = 250u;
+    sheng_gpu_busy_pm = 390u;
     gIncrementSubmitOnSleep = true;
     std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 45);
     CHECK(lineFor(text, "version=").find("dev_mode=1 dev_active=1") != std::string::npos);
@@ -2883,6 +2883,18 @@ static int devComputeModeTest() {
     CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+
+    // 1b. 5-big-core saturation with light E-cores (real macOS Edge scheduler behavior on -j4/-j8):
+    setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(1u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 390u;
+    gIncrementSubmitOnSleep = true;
+    text = runN({40, 20, 10, 1000, 1000, 1000, 1000, 1000}, 45);
+    CHECK(lineFor(text, "version=").find("dev_mode=1 dev_active=1") != std::string::npos);
+    CHECK(sheng_sched_dev_compute_active == 1u);
+    CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
 
     // 2. Switching directly from active dev/compute into a real 1T 3D game (prime_role=3):

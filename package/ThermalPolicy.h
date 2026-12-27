@@ -178,18 +178,18 @@ static inline int sheng_render_workload_update(
 
 /* Daily development / all-core CPU compute workload detector.
  *
- * Desktop Electron/Chromium/IDE apps (e.g. VS Code, Antigravity, Chrome) submit Metal
- * frames continuously (~20-28% GPU busy) as non-WindowServer GPU clients, crossing
- * sheng_render_workload_update's 25% entry / 20% hold thresholds while Prime X3 runs
- * compiler/build threads (prime_is_render == 0). That otherwise parks cpu6 (0xBF) and
- * caps d0 (1344 MHz) & d1 (2054 MHz) across an entire build.
+ * Desktop Electron/Chromium/IDE apps (e.g. VS Code, Antigravity, Chrome, Ghostty) submit
+ * Metal frames continuously on 3048x2032@120Hz (~20-42% GPU busy at low DCVS levels) as
+ * non-WindowServer GPU clients, crossing sheng_render_workload_update's 25% entry / 20%
+ * hold thresholds while compiler/build threads saturate big/all cores. That otherwise
+ * parks cpu6 (0xBF) and caps d0 (1344 MHz) & d1 (2054 MHz) across an entire build.
  *
  * Modes (boot-arg `cpufreq-dev-mode`, live sysctl `kern.unixnu_dev_mode`):
  *   0 = off   (original game-biased behavior)
- *   1 = auto  (default: detect sustained all-core compute when prime_is_render == 0 and
- *              gpu_busy_pm < 320, releasing gold_shed & framing caps without affecting
- *              1T CPU-bound 3D games [prime_is_render == 1] or GPU-heavy 3D games
- *              [gpu_busy_pm >= 350])
+ *   1 = auto  (default: detect sustained all-core or 5-big-core compute when GPU load is
+ *              below 3D gaming levels [gpu_busy_pm < 480 enter / >= 520 exit] and Prime X3
+ *              is not continuously held by a 1T 3D render thread [~32 ms leaky bucket],
+ *              releasing gold_shed & framing caps without hurting real 3D games)
  *   2 = force (workstation mode: always suppress game framing caps & gold_shed;
  *              silicon thermal curves and HW LMh remain active) */
 #define SHENG_DEV_MODE_OFF   0u
@@ -199,6 +199,7 @@ static inline int sheng_render_workload_update(
 
 struct sheng_dev_compute_state {
     uint8_t active;
+    uint8_t prime_render_duty;
     uint64_t enter_ns;
     uint64_t hold_ns;
 };
@@ -217,6 +218,7 @@ static inline int sheng_dev_compute_update(
     if (!st || dev_mode == SHENG_DEV_MODE_OFF) {
         if (st) {
             st->active = 0u;
+            st->prime_render_duty = 0u;
             st->enter_ns = 0ull;
             st->hold_ns = 0ull;
         }
@@ -224,23 +226,32 @@ static inline int sheng_dev_compute_update(
     }
     if (dev_mode >= SHENG_DEV_MODE_FORCE) {
         st->active = 1u;
+        st->prime_render_duty = 0u;
         st->enter_ns = 0ull;
         st->hold_ns = 2000000000ull;
         return 1;
     }
-    /* Real 1T CPU-bound 3D game (Prime X3 running GPU render thread) or heavy 3D GPU load
-     * (>= 35% GPU busy): exit immediately so gaming protection has zero latency. */
-    if (prime_is_render || gpu_busy_pm >= 350u) {
+    /* 漏桶防抖（+2/-1，上限 16，>=8 即连续 ~32ms 占用 X3）：过滤桌面终端/浏览器单帧 Metal 抖动，
+     * 同时保证真 1T 3D 游戏占用 X3 或重度 3D GPU 负载 (>=52%) 时迅速退出。 */
+    if (prime_is_render) {
+        st->prime_render_duty = (uint8_t)(st->prime_render_duty + 2u > 16u ? 16u : st->prime_render_duty + 2u);
+    } else if (st->prime_render_duty > 0u) {
+        --st->prime_render_duty;
+    }
+    if (st->prime_render_duty >= 8u || gpu_busy_pm >= 520u) {
         st->active = 0u;
         st->enter_ns = 0ull;
         st->hold_ns = 0ull;
         return 0;
     }
-    const int enter_sat = (gpu_busy_pm < 320u) &&
-        (d2_busy_pm >= 750u) &&
+    /* 覆盖两类典型开发编译场景：8 核全满，或调度器优先堆满 4 中核 + 1 大核（小核空闲）。 */
+    const int all_core_sat = (d2_busy_pm >= 750u) &&
         (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2200u) &&
         (d0_busy_pm >= 600u);
-    const int hold_sat = (gpu_busy_pm < 320u) &&
+    const int big_core_sat = (d2_busy_pm >= 800u) &&
+        (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2800u);
+    const int enter_sat = (gpu_busy_pm < 480u) && (all_core_sat || big_core_sat);
+    const int hold_sat = (gpu_busy_pm < 480u) &&
         (d1_hot_cores >= 2u || d1_sum_busy_pm >= 1600u) &&
         (d0_busy_pm >= 350u || d2_busy_pm >= 600u);
 
