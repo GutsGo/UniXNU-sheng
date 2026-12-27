@@ -562,6 +562,27 @@ int main() {
     req.data8 = SHENG_SMC_CMD_READ_KEY;
     assert(smcCall(req).result == SHENG_SMC_KEY_NOT_FOUND);
 
+    // Pure-integer IEEE-754 flt encoding bit-for-bit matches hardware float across 0, negative, fractional, and high temps.
+    const int32_t fltCases[] = {0, 1, -1, 500, -12500, 36666, 48750, 74500, 99999, 127000, -40000};
+    for (int32_t mc : fltCases) {
+        uint8_t got[4] = {};
+        sheng_vsmc_encode_flt(mc, got);
+        const float expected = (float)mc / 1000.0f;
+        uint8_t expBytes[4] = {};
+        std::memcpy(expBytes, &expected, 4);
+        assert(std::memcmp(got, expBytes, 4) == 0);
+    }
+
+    // Sleeping gate: virtual AppleSMC must NOT call sheng_thermal_sample() while sheng_system_sleeping == 1.
+    sheng_system_sleeping = 1;
+    gNowNs += 10000000000ULL;
+    const uint32_t samplesBeforeSleepSmc = native_thermal_info[1];
+    req.key = SHENG_SMC_FOURCC('T', 'p', '0', '1');
+    req.data8 = SHENG_SMC_CMD_READ_KEY;
+    resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && native_thermal_info[1] == samplesBeforeSleepSmc);
+    sheng_system_sleeping = 0;
+
     delete gLock;
     gLock = nullptr;
     std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate + virtual AppleSMC)\n");

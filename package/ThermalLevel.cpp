@@ -183,9 +183,11 @@ void readVirtualSmcSensors(ShengVsmcSensors *out) {
     out->batt_mc = THERMAL_NONE;
     out->skin_mc = THERMAL_NONE;
     out->board_cpu_mc = THERMAL_NONE;
+    const bool sleeping = __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
     const uint64_t now = mach_absolute_time();
     if (&native_thermal_info[0] && &native_thermal_now[0]) {
-        if (sheng_thermal_sample && (!gLevel.rounds || now - gLastAbs >= gMinIntervalAbs)) {
+        // 休眠期间禁止主动触发 TSENS MMIO 采样，仅读取已有安全快照
+        if (!sleeping && sheng_thermal_sample && (!gLevel.rounds || now - gLastAbs >= gMinIntervalAbs)) {
             gLastAbs = now;
             sheng_thermal_sample();
         }
@@ -341,7 +343,10 @@ class AppleSMCClient : public IOUserClient {
         ShengSmcKeyData req = {};
         ShengSmcKeyData resp = {};
         memcpy(&req, args->structureInput, sizeof(req));
-        ShengVsmcSensors sensors = {};
+        ShengVsmcSensors sensors = {
+            THERMAL_NONE, THERMAL_NONE, THERMAL_NONE, THERMAL_NONE,
+            THERMAL_NONE, THERMAL_NONE, THERMAL_NONE,
+        };
         if (gLock) {
             IOLockLock(gLock);
             readVirtualSmcSensors(&sensors);

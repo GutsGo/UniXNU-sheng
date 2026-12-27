@@ -198,10 +198,43 @@ static inline void sheng_vsmc_encode_sp78(int32_t mc, uint8_t out[2])
     out[1] = (uint8_t)(raw & 0xffu);
 }
 
+/* 纯整数转 IEEE-754 单精度浮点（小端），避免在 XNU ARM64e 内核中发射 scvtf/fdiv 触发 FPU Trap 或破坏用户态寄存器。 */
 static inline void sheng_vsmc_encode_flt(int32_t mc, uint8_t out[4])
 {
-    const float deg = (float)mc / 1000.0f;
-    memcpy(out, &deg, 4u);
+    if (mc == 0) {
+        out[0] = 0u; out[1] = 0u; out[2] = 0u; out[3] = 0u;
+        return;
+    }
+    uint32_t sign = 0u;
+    uint64_t mag;
+    if (mc < 0) {
+        sign = 0x80000000u;
+        mag = (uint64_t)(-(int64_t)mc);
+    } else {
+        mag = (uint64_t)mc;
+    }
+    int exp = 0;
+    if (mag >= 1000ULL) {
+        while (exp < 30 && (mag >> (exp + 1)) >= 1000ULL) ++exp;
+    } else {
+        while (exp > -10 && (mag << (-exp)) < 1000ULL) --exp;
+    }
+    const int shift = 23 - exp;
+    const uint64_t scaled = (shift >= 0) ? (mag << shift) : (mag >> (-shift));
+    uint64_t sig = scaled / 1000ULL;
+    const uint64_t rem = scaled % 1000ULL;
+    if (rem > 500ULL || (rem == 500ULL && (sig & 1ULL) != 0ULL)) {
+        ++sig;
+    }
+    if (sig >= (1ULL << 24)) {
+        sig >>= 1;
+        ++exp;
+    }
+    const uint32_t bits = sign | ((uint32_t)(exp + 127) << 23) | ((uint32_t)sig & 0x7fffffu);
+    out[0] = (uint8_t)(bits & 0xffu);
+    out[1] = (uint8_t)((bits >> 8) & 0xffu);
+    out[2] = (uint8_t)((bits >> 16) & 0xffu);
+    out[3] = (uint8_t)((bits >> 24) & 0xffu);
 }
 
 static inline const ShengVsmcEntry *sheng_vsmc_find_key(uint32_t key)
