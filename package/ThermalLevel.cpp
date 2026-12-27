@@ -35,6 +35,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include "ThermalLevel.h"
+#include "VirtualSmc.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
@@ -43,6 +44,7 @@ extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[THERMAL_GROUPS] __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 // Weak default (0) so static kernel linking succeeds when no sleep-state publisher is linked;
 // overridden automatically by a strong definition (e.g. ShengSleep.cpp) when present.
 volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
@@ -52,6 +54,8 @@ int proc_selfpid(void);
 void sheng_thermal_level_static_init(void) __asm__("__GLOBAL__sub_I_ThermalLevel.cpp");
 // 0 off, otherwise the row's st (ThermalLevel.h thermal_level_row).
 volatile int32_t native_thermal_level_state;
+// 0 off, 1 virtual AppleSMC published, negative on publish error.
+volatile int32_t native_virtual_smc_state;
 // Live fused OSThermalPressureLevel (0..4) for thermal pressure consumers.
 volatile uint32_t sheng_thermal_pressure_level;
 void sheng_thermal_level_probe(void);
@@ -169,6 +173,43 @@ unsigned currentLevel(bool sampleProbe) {
     __atomic_store_n(&sheng_thermal_pressure_level, level, __ATOMIC_RELEASE);
     return level;
 }
+
+// Snapshot current board temperatures for read-only virtual AppleSMC queries. Called with gLock held.
+void readVirtualSmcSensors(ShengVsmcSensors *out) {
+    out->cpu_d0_mc = THERMAL_NONE;
+    out->cpu_d1_mc = THERMAL_NONE;
+    out->cpu_d2_mc = THERMAL_NONE;
+    out->gpu_mc = THERMAL_NONE;
+    out->batt_mc = THERMAL_NONE;
+    out->skin_mc = THERMAL_NONE;
+    out->board_cpu_mc = THERMAL_NONE;
+    const uint64_t now = mach_absolute_time();
+    if (&native_thermal_info[0] && &native_thermal_now[0]) {
+        if (sheng_thermal_sample && (!gLevel.rounds || now - gLastAbs >= gMinIntervalAbs)) {
+            gLastAbs = now;
+            sheng_thermal_sample();
+        }
+        if (native_thermal_info[0] == 2) {
+            out->cpu_d0_mc = native_thermal_now[THERMAL_GROUP_CPU_D0];
+            out->cpu_d1_mc = native_thermal_now[THERMAL_GROUP_CPU_D1];
+            out->cpu_d2_mc = native_thermal_now[THERMAL_GROUP_CPU_D2];
+            out->gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
+        }
+    }
+    if (&native_battery_stats[0]) {
+        out->batt_mc = thermal_level_batt_mc_from_stats(
+            native_battery_stats[0], native_battery_stats[5], native_battery_stats[4]);
+    }
+    if (&native_charge_thermal_stats[0]) {
+        const uint32_t ctFlags = static_cast<uint32_t>(native_charge_thermal_stats[0]);
+        if ((ctFlags & 0x2u) != 0u) {
+            const int32_t skin = native_charge_thermal_stats[1];
+            const int32_t bcpu = native_charge_thermal_stats[3];
+            if (skin > -40000 && skin < 150000) out->skin_mc = skin;
+            if (bcpu > -40000 && bcpu < 150000) out->board_cpu_mc = bcpu;
+        }
+    }
+}
 }  // namespace
 
 class AppleSMCSensorDispatcher : public IOService {
@@ -275,6 +316,67 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleSMCSensorDispatcherUserClient, IOUserClient)
 
+class AppleSMC : public IOService {
+    OSDeclareDefaultStructors(AppleSMC)
+public:
+    bool publish() {
+        setProperty("IOUserClientClass", "AppleSMCClient");
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(AppleSMC, IOService)
+
+class AppleSMCClient : public IOUserClient {
+    OSDeclareDefaultStructors(AppleSMCClient)
+
+    static IOReturn sOpen(OSObject *, void *, IOExternalMethodArguments *) {
+        return kIOReturnSuccess;
+    }
+    static IOReturn sClose(OSObject *, void *, IOExternalMethodArguments *) {
+        return kIOReturnSuccess;
+    }
+    static IOReturn sHandleYpcEvent(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || !args->structureInput || !args->structureOutput) return kIOReturnBadArgument;
+        ShengSmcKeyData req = {};
+        ShengSmcKeyData resp = {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        ShengVsmcSensors sensors = {};
+        if (gLock) {
+            IOLockLock(gLock);
+            readVirtualSmcSensors(&sensors);
+            IOLockUnlock(gLock);
+        }
+        sheng_vsmc_handle(&req, &resp, &sensors);
+        memcpy(args->structureOutput, &resp, sizeof(resp));
+        return kIOReturnSuccess;
+    }
+
+public:
+    bool initWithTask(task_t task, void *security, UInt32 type) override {
+        return IOUserClient::initWithTask(task, security, type);
+    }
+    bool start(IOService *provider) override {
+        if (!OSDynamicCast(AppleSMC, provider) || !IOUserClient::start(provider)) return false;
+        setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+        return true;
+    }
+    IOReturn clientClose() override {
+        terminate();
+        return kIOReturnSuccess;
+    }
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
+        static const IOExternalMethodDispatch methods[SHENG_SMC_SELECTORS] = {
+            {&AppleSMCClient::sOpen, 0, 0, 0, 0},
+            {&AppleSMCClient::sClose, 0, 0, 0, 0},
+            {&AppleSMCClient::sHandleYpcEvent, 0, sizeof(ShengSmcKeyData), 0, sizeof(ShengSmcKeyData)},
+        };
+        if (selector >= SHENG_SMC_SELECTORS) return kIOReturnUnsupported;
+        return IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&methods[selector]), this, nullptr);
+    }
+};
+OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient)
+
 extern "C" void sheng_thermal_level_probe(void) {
     unsigned mode = 0;
     PE_parse_boot_argn("thermal-level", &mode, sizeof mode);
@@ -297,7 +399,10 @@ extern "C" void sheng_thermal_level_probe(void) {
     gLock = IOLockAlloc();
     if (!gLock) {native_thermal_level_state = -2; return;}
     // The class names are Apple's. They must be free: the original kext is not in the image, and nothing ran the initializer before.
-    static const char *const kClassNames[2] = {"AppleSMCSensorDispatcher", "AppleSMCSensorDispatcherUserClient"};
+    static const char *const kClassNames[4] = {
+        "AppleSMCSensorDispatcher", "AppleSMCSensorDispatcherUserClient",
+        "AppleSMC", "AppleSMCClient"
+    };
     for (const char *name : kClassNames) {
         const OSSymbol *symbol = OSSymbol::withCString(name);
         const bool taken = symbol && OSMetaClass::getMetaClassWithName(symbol);
@@ -331,6 +436,26 @@ extern "C" void sheng_thermal_level_probe(void) {
     }
     native_thermal_level_state = 1;
     service->release();   // the platform's attachment keeps it
+
+    unsigned vsmcMode = 0;
+    PE_parse_boot_argn("virtual-smc", &vsmcMode, sizeof vsmcMode);
+    if (vsmcMode == 1) {
+        AppleSMC *smc = OSTypeAlloc(AppleSMC);
+        if (!smc || !smc->init()) {
+            OSSafeReleaseNULL(smc);
+            native_virtual_smc_state = -2;
+        } else if (!smc->attach(IOService::getPlatform())) {
+            smc->release();
+            native_virtual_smc_state = -3;
+        } else if (!smc->start(IOService::getPlatform()) || !smc->publish()) {
+            smc->detach(IOService::getPlatform());
+            smc->release();
+            native_virtual_smc_state = -3;
+        } else {
+            native_virtual_smc_state = 1;
+            smc->release();
+        }
+    }
 }
 
 extern "C" void sheng_thermal_level_tick(void) {

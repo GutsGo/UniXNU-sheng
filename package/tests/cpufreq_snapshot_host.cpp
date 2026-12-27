@@ -95,6 +95,7 @@ volatile uint32_t sheng_power_mode;
 volatile uint32_t sheng_sched_low_power;
 volatile uint32_t sheng_gpu_busy_pm = 450u;
 int sheng_edge_prime_cpu = 7;
+volatile uint32_t sheng_sched_dev_compute_active = 0u;
 static std::atomic<bool> gHostGpuRenderActive{true};
 static std::atomic<uint32_t> gHostPrimeRole{3u};
 bool sheng_sched_has_active_gpu_render(void) { return gHostGpuRenderActive.load(std::memory_order_relaxed); }
@@ -2878,6 +2879,7 @@ static int devComputeModeTest() {
     gIncrementSubmitOnSleep = true;
     std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 45);
     CHECK(lineFor(text, "version=").find("dev_mode=1 dev_active=1") != std::string::npos);
+    CHECK(sheng_sched_dev_compute_active == 1u);
     CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
@@ -2898,6 +2900,7 @@ static int devComputeModeTest() {
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 55);
     gOnSleepStep = nullptr;
     CHECK(lineFor(text, "version=").find("dev_mode=1 dev_active=0") != std::string::npos);
+    CHECK(sheng_sched_dev_compute_active == 0u);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1382400 || field(lineFor(text, "d0 "), "vote_khz") <= 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2188800);

@@ -1,0 +1,315 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Pure-C read-only virtual AppleSMC protocol helpers (80-byte LP64/arm64 SMCKeyData_t ABI).
+ * Exposes real SM8550 TSENS CPU/GPU die temperatures, battery temperature, and board/skin NTC
+ * thermistors to macOS monitoring tools (LemonMonitor, Stats, iStat Menus) while strictly
+ * rejecting writes and returning kSMCKeyNotFound (0x84) for all unimplemented power/battery
+ * control keys so powerd/IOPMrootDomain stay on ShengBattery and AppleSMCSensorDispatcher. */
+#ifndef SHENG_VIRTUAL_SMC_H
+#define SHENG_VIRTUAL_SMC_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "ThermalProbe.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef SHENG_VSMC_RO_CONST
+#ifdef __APPLE__
+#define SHENG_VSMC_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_VSMC_RO_CONST
+#endif
+#endif
+
+/* AppleSMCClient externalMethod selectors (standard macOS AppleSMC ABI). */
+enum {
+    SHENG_SMC_SEL_OPEN             = 0u,
+    SHENG_SMC_SEL_CLOSE            = 1u,
+    SHENG_SMC_SEL_HANDLE_YPC_EVENT = 2u,
+    SHENG_SMC_SELECTORS            = 3u,
+};
+
+/* SMC command codes (SMCKeyData_t.data8). */
+enum {
+    SHENG_SMC_CMD_READ_KEY           = 5u,
+    SHENG_SMC_CMD_WRITE_KEY          = 6u,
+    SHENG_SMC_CMD_GET_KEY_FROM_INDEX = 8u,
+    SHENG_SMC_CMD_READ_KEYINFO       = 9u,
+    SHENG_SMC_CMD_READ_PLIMIT        = 11u,
+    SHENG_SMC_CMD_READ_VERS          = 12u,
+};
+
+/* SMC result codes (SMCKeyData_t.result). */
+enum {
+    SHENG_SMC_OK            = 0x00u,
+    SHENG_SMC_BAD_CMD       = 0x82u,
+    SHENG_SMC_KEY_NOT_FOUND = 0x84u,
+    SHENG_SMC_NOT_WRITABLE  = 0x85u,
+    SHENG_SMC_ATTR_READ     = 0x80u,
+};
+
+#define SHENG_SMC_FOURCC(a, b, c, d) \
+    (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
+     ((uint32_t)(uint8_t)(c) << 8)  | ((uint32_t)(uint8_t)(d)))
+
+#define SHENG_SMC_TYPE_UI8  SHENG_SMC_FOURCC('u', 'i', '8', ' ')
+#define SHENG_SMC_TYPE_UI32 SHENG_SMC_FOURCC('u', 'i', '3', '2')
+#define SHENG_SMC_TYPE_SP78 SHENG_SMC_FOURCC('s', 'p', '7', '8')
+#define SHENG_SMC_TYPE_FLT  SHENG_SMC_FOURCC('f', 'l', 't', ' ')
+
+/* Exact 80-byte macOS LP64/arm64 SMCKeyData_t layout (natural alignment, NOT packed). */
+typedef struct {
+    uint8_t  major;
+    uint8_t  minor;
+    uint8_t  build;
+    uint8_t  reserved[1];
+    uint16_t release;
+} ShengSmcVers;
+
+typedef struct {
+    uint16_t version;
+    uint16_t length;
+    uint32_t cpuPLimit;
+    uint32_t gpuPLimit;
+    uint32_t memPLimit;
+} ShengSmcPLimit;
+
+typedef struct {
+    uint32_t dataSize;
+    uint32_t dataType;
+    uint8_t  dataAttributes;
+} ShengSmcKeyInfo;
+
+typedef struct {
+    uint32_t        key;
+    ShengSmcVers    vers;
+    ShengSmcPLimit  pLimitData;
+    ShengSmcKeyInfo keyInfo;
+    uint8_t         result;
+    uint8_t         status;
+    uint8_t         data8;
+    uint32_t        data32;
+    uint8_t         bytes[32];
+} ShengSmcKeyData;
+
+#if defined(__cplusplus)
+static_assert(sizeof(ShengSmcKeyData) == 80, "SMCKeyData_t size must be 80 bytes");
+static_assert(offsetof(ShengSmcKeyData, keyInfo) == 28, "SMCKeyData_t.keyInfo offset");
+static_assert(offsetof(ShengSmcKeyData, result) == 40, "SMCKeyData_t.result offset");
+static_assert(offsetof(ShengSmcKeyData, data8) == 42, "SMCKeyData_t.data8 offset");
+static_assert(offsetof(ShengSmcKeyData, data32) == 44, "SMCKeyData_t.data32 offset");
+static_assert(offsetof(ShengSmcKeyData, bytes) == 48, "SMCKeyData_t.bytes offset");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ShengSmcKeyData) == 80, "SMCKeyData_t size must be 80 bytes");
+_Static_assert(offsetof(ShengSmcKeyData, keyInfo) == 28, "SMCKeyData_t.keyInfo offset");
+_Static_assert(offsetof(ShengSmcKeyData, result) == 40, "SMCKeyData_t.result offset");
+_Static_assert(offsetof(ShengSmcKeyData, data8) == 42, "SMCKeyData_t.data8 offset");
+_Static_assert(offsetof(ShengSmcKeyData, data32) == 44, "SMCKeyData_t.data32 offset");
+_Static_assert(offsetof(ShengSmcKeyData, bytes) == 48, "SMCKeyData_t.bytes offset");
+#endif
+
+/* Live thermal snapshot fed into virtual SMC queries (all temperatures in millidegrees C, or THERMAL_NONE). */
+typedef struct {
+    int32_t cpu_d0_mc;    /* A510 E-cluster die temp */
+    int32_t cpu_d1_mc;    /* Gold A715/A710 cluster die temp */
+    int32_t cpu_d2_mc;    /* Prime X3 die temp */
+    int32_t gpu_mc;       /* Adreno 740 die temp */
+    int32_t batt_mc;      /* Battery pack temp */
+    int32_t skin_mc;      /* Chassis virtual skin temp */
+    int32_t board_cpu_mc; /* Motherboard CPU NTC temp */
+} ShengVsmcSensors;
+
+enum {
+    SHENG_VSMC_SRC_KEY_COUNT = 0u,
+    SHENG_VSMC_SRC_FAN_COUNT = 1u,
+    SHENG_VSMC_SRC_CPU_MAX   = 2u,
+    SHENG_VSMC_SRC_CPU_D2    = 3u,
+    SHENG_VSMC_SRC_CPU_D1    = 4u,
+    SHENG_VSMC_SRC_CPU_D0    = 5u,
+    SHENG_VSMC_SRC_GPU       = 6u,
+    SHENG_VSMC_SRC_BATT      = 7u,
+    SHENG_VSMC_SRC_SKIN      = 8u,
+    SHENG_VSMC_SRC_BOARD_CPU = 9u,
+};
+
+typedef struct {
+    uint32_t key;
+    uint32_t dataType;
+    uint8_t  dataSize;
+    uint8_t  source;
+} ShengVsmcEntry;
+
+/* Sorted canonical read-only sensor keys (Apple Silicon Tp/Tg `flt ` + universal TC/TG/TB/Ts `sp78`). */
+static const ShengVsmcEntry kShengVsmcKeys[] SHENG_VSMC_RO_CONST = {
+    { SHENG_SMC_FOURCC('#', 'K', 'E', 'Y'), SHENG_SMC_TYPE_UI32, 4u, SHENG_VSMC_SRC_KEY_COUNT },
+    { SHENG_SMC_FOURCC('F', 'N', 'u', 'm'), SHENG_SMC_TYPE_UI8,  1u, SHENG_VSMC_SRC_FAN_COUNT },
+    { SHENG_SMC_FOURCC('T', 'B', '0', 'T'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_BATT },
+    { SHENG_SMC_FOURCC('T', 'B', '1', 'T'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_BATT },
+    { SHENG_SMC_FOURCC('T', 'C', '0', 'D'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_CPU_D2 },
+    { SHENG_SMC_FOURCC('T', 'C', '0', 'E'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_CPU_D1 },
+    { SHENG_SMC_FOURCC('T', 'C', '0', 'F'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_CPU_D0 },
+    { SHENG_SMC_FOURCC('T', 'C', '0', 'P'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_CPU_MAX },
+    { SHENG_SMC_FOURCC('T', 'G', '0', 'P'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_GPU },
+    { SHENG_SMC_FOURCC('T', 'g', '0', '5'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_GPU },
+    { SHENG_SMC_FOURCC('T', 'p', '0', '1'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_CPU_D2 },
+    { SHENG_SMC_FOURCC('T', 'p', '0', '5'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_CPU_D1 },
+    { SHENG_SMC_FOURCC('T', 'p', '0', '9'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_CPU_D0 },
+    { SHENG_SMC_FOURCC('T', 's', '0', 'P'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_SKIN },
+    { SHENG_SMC_FOURCC('T', 's', '0', 'S'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_BOARD_CPU },
+};
+#define SHENG_VSMC_KEY_COUNT ((uint32_t)(sizeof(kShengVsmcKeys) / sizeof(kShengVsmcKeys[0])))
+
+static inline int32_t sheng_vsmc_cpu_max_mc(const ShengVsmcSensors *s)
+{
+    int32_t best = THERMAL_NONE;
+    const int32_t vals[3] = { s->cpu_d0_mc, s->cpu_d1_mc, s->cpu_d2_mc };
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (vals[i] != THERMAL_NONE && (best == THERMAL_NONE || vals[i] > best)) best = vals[i];
+    }
+    return best;
+}
+
+static inline int32_t sheng_vsmc_resolve_mc(uint8_t src, const ShengVsmcSensors *s)
+{
+    if (!s) return THERMAL_NONE;
+    switch (src) {
+    case SHENG_VSMC_SRC_CPU_MAX:   return sheng_vsmc_cpu_max_mc(s);
+    case SHENG_VSMC_SRC_CPU_D2:    return s->cpu_d2_mc;
+    case SHENG_VSMC_SRC_CPU_D1:    return s->cpu_d1_mc;
+    case SHENG_VSMC_SRC_CPU_D0:    return s->cpu_d0_mc;
+    case SHENG_VSMC_SRC_GPU:       return s->gpu_mc;
+    case SHENG_VSMC_SRC_BATT:      return s->batt_mc;
+    case SHENG_VSMC_SRC_SKIN:      return s->skin_mc;
+    case SHENG_VSMC_SRC_BOARD_CPU: return s->board_cpu_mc;
+    default:                       return THERMAL_NONE;
+    }
+}
+
+static inline void sheng_vsmc_encode_sp78(int32_t mc, uint8_t out[2])
+{
+    if (mc > 127000) mc = 127000;
+    if (mc < -127000) mc = -127000;
+    const int32_t scaled = (mc * 256) / 1000;
+    const uint16_t raw = (uint16_t)(int16_t)scaled;
+    out[0] = (uint8_t)(raw >> 8);
+    out[1] = (uint8_t)(raw & 0xffu);
+}
+
+static inline void sheng_vsmc_encode_flt(int32_t mc, uint8_t out[4])
+{
+    const float deg = (float)mc / 1000.0f;
+    memcpy(out, &deg, 4u);
+}
+
+static inline const ShengVsmcEntry *sheng_vsmc_find_key(uint32_t key)
+{
+    for (uint32_t i = 0u; i < SHENG_VSMC_KEY_COUNT; ++i) {
+        if (kShengVsmcKeys[i].key == key) return &kShengVsmcKeys[i];
+    }
+    return NULL;
+}
+
+/* Handle one AppleSMCClient selector-2 (kSMCHandleYPCEvent) 80-byte request. */
+static inline void sheng_vsmc_handle(
+    const ShengSmcKeyData *in,
+    ShengSmcKeyData *out,
+    const ShengVsmcSensors *sensors)
+{
+    if (!in || !out) return;
+    memset(out, 0, sizeof(*out));
+    out->key = in->key;
+    out->data8 = in->data8;
+
+    switch (in->data8) {
+    case SHENG_SMC_CMD_READ_VERS:
+        out->vers.major = 2u;
+        out->vers.minor = 73u;
+        out->vers.build = 0u;
+        out->vers.release = 0x0001u;
+        out->result = SHENG_SMC_OK;
+        return;
+
+    case SHENG_SMC_CMD_READ_PLIMIT:
+        out->pLimitData.version = 1u;
+        out->pLimitData.length = 16u;
+        out->result = SHENG_SMC_OK;
+        return;
+
+    case SHENG_SMC_CMD_GET_KEY_FROM_INDEX:
+        if (in->data32 >= SHENG_VSMC_KEY_COUNT) {
+            out->result = SHENG_SMC_KEY_NOT_FOUND;
+            return;
+        }
+        out->key = kShengVsmcKeys[in->data32].key;
+        out->data32 = in->data32;
+        out->result = SHENG_SMC_OK;
+        return;
+
+    case SHENG_SMC_CMD_READ_KEYINFO: {
+        const ShengVsmcEntry *e = sheng_vsmc_find_key(in->key);
+        if (!e) {
+            out->result = SHENG_SMC_KEY_NOT_FOUND;
+            return;
+        }
+        out->keyInfo.dataSize = e->dataSize;
+        out->keyInfo.dataType = e->dataType;
+        out->keyInfo.dataAttributes = SHENG_SMC_ATTR_READ;
+        out->result = SHENG_SMC_OK;
+        return;
+    }
+
+    case SHENG_SMC_CMD_READ_KEY: {
+        const ShengVsmcEntry *e = sheng_vsmc_find_key(in->key);
+        if (!e) {
+            out->result = SHENG_SMC_KEY_NOT_FOUND;
+            return;
+        }
+        out->keyInfo.dataSize = e->dataSize;
+        out->keyInfo.dataType = e->dataType;
+        out->keyInfo.dataAttributes = SHENG_SMC_ATTR_READ;
+        if (e->source == SHENG_VSMC_SRC_KEY_COUNT) {
+            const uint32_t n = SHENG_VSMC_KEY_COUNT;
+            out->bytes[0] = (uint8_t)(n >> 24);
+            out->bytes[1] = (uint8_t)(n >> 16);
+            out->bytes[2] = (uint8_t)(n >> 8);
+            out->bytes[3] = (uint8_t)(n & 0xffu);
+            out->result = SHENG_SMC_OK;
+            return;
+        }
+        if (e->source == SHENG_VSMC_SRC_FAN_COUNT) {
+            out->bytes[0] = 0u;
+            out->result = SHENG_SMC_OK;
+            return;
+        }
+        const int32_t mc = sheng_vsmc_resolve_mc(e->source, sensors);
+        if (mc == THERMAL_NONE) {
+            out->result = SHENG_SMC_KEY_NOT_FOUND;
+            return;
+        }
+        if (e->dataType == SHENG_SMC_TYPE_FLT) {
+            sheng_vsmc_encode_flt(mc, out->bytes);
+        } else {
+            sheng_vsmc_encode_sp78(mc, out->bytes);
+        }
+        out->result = SHENG_SMC_OK;
+        return;
+    }
+
+    case SHENG_SMC_CMD_WRITE_KEY:
+        out->result = SHENG_SMC_NOT_WRITABLE;
+        return;
+
+    default:
+        out->result = SHENG_SMC_BAD_CMD;
+        return;
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

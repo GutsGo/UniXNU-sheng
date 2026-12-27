@@ -425,6 +425,21 @@ static void check_charge_limit(ShengBattmgr *b)
         b->suspend_wanted = 1;
         b->suspend_acked = -1;
         b->suspend_tries = 0;
+        return;
+    }
+
+    /* If NAV mode (0x03) read back non-zero yet ADSP keeps actively charging past charge_limit_pct + hysteresis
+     * (seen on hardware when NAV threshold is ignored or lost across PD attach), escalate ONCE to GLOBAL (0x11). */
+    if (s.external && b->charge_suspended_by_us && b->smart_chg_mode == 1 &&
+        s.charge_known && s.charging && s.current_ma > 200 &&
+        s.percent >= (int)b->charge_limit_pct + (int)SHENG_BATTMGR_CHARGE_LIMIT_HYST) {
+        b->smart_chg_mode = 2;
+        b->charge_suspended_by_us = 0;
+        b->smart_chg_applied_pct = 0;
+        b->smart_chg_clear_stage = 0;
+        b->suspend_wanted = 1;
+        b->suspend_acked = -1;
+        b->suspend_tries = 0;
     }
 }
 

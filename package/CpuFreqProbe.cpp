@@ -91,6 +91,7 @@ extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 extern int sheng_edge_prime_cpu __attribute__((weak_import));
+extern volatile uint32_t sheng_sched_dev_compute_active __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 uint32_t sheng_sched_cpu_running_role(int cpuid) __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
@@ -982,6 +983,8 @@ void governorThread(void *, wait_result_t) {
                 renderWorkloadSt = {};
                 devComputeSt = {};
                 __atomic_store_n(&sheng_dev_compute_active, 0u, __ATOMIC_RELEASE);
+                if (&sheng_sched_dev_compute_active)
+                    __atomic_store_n(&sheng_sched_dev_compute_active, 0u, __ATOMIC_RELEASE);
                 gameKneeSt = {};
                 memBcmCapSt = {};
                 wasSleeping = true;
@@ -1011,6 +1014,8 @@ void governorThread(void *, wait_result_t) {
             renderWorkloadSt = {};
             devComputeSt = {};
             __atomic_store_n(&sheng_dev_compute_active, 0u, __ATOMIC_RELEASE);
+            if (&sheng_sched_dev_compute_active)
+                __atomic_store_n(&sheng_sched_dev_compute_active, 0u, __ATOMIC_RELEASE);
             gameKneeSt = {};
             memBcmCapSt = {};
             curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
@@ -1153,6 +1158,8 @@ void governorThread(void *, wait_result_t) {
             &devComputeSt, effDevMode, primeIsRender ? 1 : 0, gpuBusyPm,
             (uint32_t)busy[0], d1HotCores, d1SumBusy, (uint32_t)busy[2], ns) != 0;
         __atomic_store_n(&sheng_dev_compute_active, devComputeActive ? 1u : 0u, __ATOMIC_RELEASE);
+        if (&sheng_sched_dev_compute_active)
+            __atomic_store_n(&sheng_sched_dev_compute_active, devComputeActive ? 1u : 0u, __ATOMIC_RELEASE);
         bool renderFraming = framing;
         if (hasRenderTelemetry) {
             renderFraming = sheng_render_workload_update(
@@ -1683,6 +1690,8 @@ extern "C" void sheng_cpufreq_probe(void) {
     if (devMode > SHENG_DEV_MODE_MAX) devMode = SHENG_DEV_MODE_MAX;
     __atomic_store_n(&sheng_dev_mode, devMode, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_dev_compute_active, 0u, __ATOMIC_RELEASE);
+    if (&sheng_sched_dev_compute_active)
+        __atomic_store_n(&sheng_sched_dev_compute_active, 0u, __ATOMIC_RELEASE);
     unsigned panelOffPark = SHENG_CPUFREQ_PANEL_PARK_ECORES;
     static const char kArgPanelOffPark[] CF_RO_CONST = "cpufreq-panel-off-park";
     PE_parse_boot_argn(kArgPanelOffPark, &panelOffPark, sizeof(panelOffPark));

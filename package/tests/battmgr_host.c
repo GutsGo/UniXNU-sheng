@@ -786,6 +786,32 @@ int main(void)
         CHECK(b.charge_limit_faulted == 1 && b.charge_suspended_by_us == 0 && b.suspend_wanted == -1);
         CHECK(sheng_battmgr_next(&b, request) == 0);
 
+        /* 13. NAV overshoot fallback: NAV (0x03) read back 2 yet ADSP keeps actively charging past limit + 2 % (> 200 mA) ->
+         * escalates ONCE to GLOBAL (0x11) and does NOT oscillate if still charging. */
+        smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        battery[0] = 1; battery[4] = 7500; battery[9] = -1500000;
+        sheng_battmgr_set_charge_limit(&b, 0);
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == ((80u << 16) | SHENG_SMART_CHG_NAV_ENABLE));
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && b.smart_chg_mode == 1);
+        /* At 81 % (< limit + 2) while charging: no escalation yet. */
+        battery[4] = 8100; battery[9] = -1500000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.smart_chg_mode == 1 && b.suspend_wanted == -1);
+        /* At 82 % (>= limit + 2) while actively charging (+1500 mA): escalates ONCE to GLOBAL (0x11). */
+        battery[4] = 8200; battery[9] = -1500000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.smart_chg_mode == 2 && b.suspend_wanted == 1);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == ((80u << 16) | SHENG_SMART_CHG_GLOBAL_ENABLE));
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && b.smart_chg_mode == 2 && b.suspend_wanted == -1);
+        /* Bounded: stays in GLOBAL without looping writes even if current remains > 200 mA at 83 %. */
+        battery[4] = 8300; battery[9] = -1500000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.smart_chg_mode == 2 && b.suspend_wanted == -1 && sheng_battmgr_next(&b, request) == 0);
+
         smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
         board[SHENG_BATTMGR_SMART_CHG] = 0;
         board_answers = 0;

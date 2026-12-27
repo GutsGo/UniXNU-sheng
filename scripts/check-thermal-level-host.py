@@ -290,7 +290,7 @@ int proc_selfpid(void) { return 42; }
 void sheng_thermal_level_static_init(void) __asm__("__GLOBAL__sub_I_ThermalLevel.cpp");
 void sheng_thermal_level_static_init(void) {}
 int PE_parse_boot_argn(const char *arg, void *out, int size) {
-    if (std::strcmp(arg, "thermal-level") == 0 && size >= 4) {
+    if ((std::strcmp(arg, "thermal-level") == 0 || std::strcmp(arg, "virtual-smc") == 0) && size >= 4) {
         uint32_t v = 1;
         std::memcpy(out, &v, 4);
         return 1;
@@ -310,6 +310,7 @@ volatile uint32_t native_thermal_info[9] = {2, 1, 0, 0, 0, 0, 0, 0, 0};
 volatile int32_t native_thermal_now[8] = {50000, 50000, 50000, 50000, 50000, 50000, 50000, 50000};
 volatile int32_t native_battery_stats[16] = {4, 80, 4100, 0, 3200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 volatile int32_t native_charger_stats[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+volatile int32_t native_charge_thermal_stats[16] = {0x7, 33500, 32800, 44250, 33100, 39000, 22000, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 void sheng_thermal_sample(void) { native_thermal_info[1] = native_thermal_info[1] + 1; }
 }
 
@@ -471,9 +472,99 @@ int main() {
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
     assert(gIopmEvents.size() == 6 && gIopmEvents.back().val == 0u);
 
+    // 7. Virtual AppleSMC (virtual-smc=1): verify 80-byte ABI, AppleSMCClient selectors, flt/sp78 keys,
+    //    enumeration, read-only write rejection (0x85), and unknown key handling (0x84).
+    assert(native_virtual_smc_state == 1);
+    native_thermal_now[THERMAL_GROUP_CPU_D0] = 52500;
+    native_thermal_now[THERMAL_GROUP_CPU_D1] = 63250;
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 74500;
+    native_thermal_now[THERMAL_GROUP_GPU]    = 48750;
+    native_battery_stats[4] = 2850; // 28.5 C
+    AppleSMC smcDev;
+    AppleSMCClient smcClient;
+    assert(smcClient.start(&smcDev));
+    IOExternalMethodArguments emptyArgs = {};
+    assert(smcClient.externalMethod(SHENG_SMC_SEL_OPEN, &emptyArgs, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+    assert(smcClient.externalMethod(SHENG_SMC_SEL_CLOSE, &emptyArgs, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+    assert(smcClient.externalMethod(99u, &emptyArgs, nullptr, nullptr, nullptr) == kIOReturnUnsupported);
+
+    auto smcCall = [&](const ShengSmcKeyData &in) {
+        ShengSmcKeyData out = {};
+        IOExternalMethodArguments a = {nullptr, &out, &in};
+        assert(smcClient.externalMethod(SHENG_SMC_SEL_HANDLE_YPC_EVENT, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        return out;
+    };
+
+    // #KEY count + enumerate all keys via kSMCGetKeyFromIndex
+    ShengSmcKeyData req = {};
+    req.key = SHENG_SMC_FOURCC('#', 'K', 'E', 'Y');
+    req.data8 = SHENG_SMC_CMD_READ_KEY;
+    ShengSmcKeyData resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && resp.keyInfo.dataSize == 4u && resp.keyInfo.dataType == SHENG_SMC_TYPE_UI32);
+    const uint32_t keyCount = ((uint32_t)resp.bytes[0] << 24) | ((uint32_t)resp.bytes[1] << 16) |
+                              ((uint32_t)resp.bytes[2] << 8) | (uint32_t)resp.bytes[3];
+    assert(keyCount == SHENG_VSMC_KEY_COUNT);
+    for (uint32_t idx = 0; idx < keyCount; ++idx) {
+        ShengSmcKeyData er = {};
+        er.data8 = SHENG_SMC_CMD_GET_KEY_FROM_INDEX;
+        er.data32 = idx;
+        ShengSmcKeyData eo = smcCall(er);
+        assert(eo.result == SHENG_SMC_OK && eo.key == kShengVsmcKeys[idx].key);
+    }
+    ShengSmcKeyData oob = {};
+    oob.data8 = SHENG_SMC_CMD_GET_KEY_FROM_INDEX;
+    oob.data32 = keyCount;
+    assert(smcCall(oob).result == SHENG_SMC_KEY_NOT_FOUND);
+
+    // Apple Silicon flt keys (Tp01=74.5 C, Tg05=48.75 C)
+    req = {};
+    req.key = SHENG_SMC_FOURCC('T', 'p', '0', '1');
+    req.data8 = SHENG_SMC_CMD_READ_KEYINFO;
+    resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && resp.keyInfo.dataType == SHENG_SMC_TYPE_FLT && resp.keyInfo.dataSize == 4u);
+    req.data8 = SHENG_SMC_CMD_READ_KEY;
+    resp = smcCall(req);
+    float tp01 = 0.0f;
+    std::memcpy(&tp01, resp.bytes, 4);
+    assert(resp.result == SHENG_SMC_OK && tp01 > 74.4f && tp01 < 74.6f);
+
+    req.key = SHENG_SMC_FOURCC('T', 'g', '0', '5');
+    resp = smcCall(req);
+    float tg05 = 0.0f;
+    std::memcpy(&tg05, resp.bytes, 4);
+    assert(resp.result == SHENG_SMC_OK && tg05 > 48.7f && tg05 < 48.8f);
+
+    // Universal sp78 keys (TC0P max=74.5 C -> 0x4a80, TB0T=28.5 C -> 0x1c80, Ts0P=33.5 C -> 0x2180, FNum=0)
+    req.key = SHENG_SMC_FOURCC('T', 'C', '0', 'P');
+    resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && resp.keyInfo.dataType == SHENG_SMC_TYPE_SP78 && resp.bytes[0] == 0x4au && resp.bytes[1] == 0x80u);
+    req.key = SHENG_SMC_FOURCC('T', 'B', '0', 'T');
+    resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && resp.bytes[0] == 0x1cu && resp.bytes[1] == 0x80u);
+    req.key = SHENG_SMC_FOURCC('T', 's', '0', 'P');
+    resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && resp.bytes[0] == 0x21u && resp.bytes[1] == 0x80u);
+    req.key = SHENG_SMC_FOURCC('F', 'N', 'u', 'm');
+    resp = smcCall(req);
+    assert(resp.result == SHENG_SMC_OK && resp.keyInfo.dataSize == 1u && resp.bytes[0] == 0u);
+
+    // Unknown power/battery control key (CH0I) returns kSMCKeyNotFound (0x84); write rejected with 0x85.
+    req.key = SHENG_SMC_FOURCC('C', 'H', '0', 'I');
+    req.data8 = SHENG_SMC_CMD_READ_KEY;
+    assert(smcCall(req).result == SHENG_SMC_KEY_NOT_FOUND);
+    req.key = SHENG_SMC_FOURCC('T', 'p', '0', '1');
+    req.data8 = SHENG_SMC_CMD_WRITE_KEY;
+    assert(smcCall(req).result == SHENG_SMC_NOT_WRITABLE);
+
+    // Unavailable sensor (THERMAL_NONE) cleanly returns kSMCKeyNotFound rather than garbage.
+    native_thermal_now[THERMAL_GROUP_GPU] = THERMAL_NONE;
+    req.key = SHENG_SMC_FOURCC('T', 'g', '0', '5');
+    req.data8 = SHENG_SMC_CMD_READ_KEY;
+    assert(smcCall(req).result == SHENG_SMC_KEY_NOT_FOUND);
+
     delete gLock;
     gLock = nullptr;
-    std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate)\n");
+    std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate + virtual AppleSMC)\n");
     return 0;
 }
 """
