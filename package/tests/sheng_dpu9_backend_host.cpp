@@ -403,6 +403,62 @@ int main() {
         gHostCompPrepareFn = nullptr;
     }
 
-    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, owned UBWC companion lifecycle, multi-layer, fast-flip, NV12+QSEED4, VFP DCS)\n");
+    // 唤醒周期帧锁存确认测试（供 AppleARMBacklight 消除 600ms 盲等延迟）
+    {
+        MockRegs cycleMock;
+        cycleMock.mdss[kMdssUbwcDecHwVer] = 0x40030001u;
+        cycleMock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
+        cycleMock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
+
+        Dpu9State &st = gDpu9;
+        st = {};
+        st.io = {&cycleMock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar};
+        gHostWakeGen = 0u;
+        sheng_dpu9_note_wake_cycle(0u);
+        assert(!native_legacy_display_has_confirmed_cycle_frame(0u, true));
+        assert(ops->start(&st, 3048u, 2032u, 120u));
+        assert(!native_legacy_display_has_confirmed_cycle_frame(0u, true));
+
+        native_dpu::LayerDesc layer{};
+        layer.active = true;
+        layer.mrEligible = true;
+        layer.format = native_dpu::kFmtBgra8;
+        layer.stride = 3048u * 4u;
+        layer.iova = 0x10000000u;
+        layer.geom = {0, 0, 3048, 2032, 0, 0, 3048, 2032};
+        layer.surface = {0x900000000ull, 0x900800000ull, 0x901000000ull, 0x10000000u, 6048u, 1u};
+
+        // 提交帧但 CTL_0_FLUSH 尚未清零时不得提前确认
+        assert(ops->present(&st, &layer, 1u, false, nullptr));
+        assert(!ops->pollLatched(&st, nullptr));
+        assert(!native_legacy_display_has_confirmed_cycle_frame(0u, true));
+
+        // 硬件 CTL_0_FLUSH 清零后立刻确认当前 gen=0 周期
+        cycleMock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+        assert(ops->pollLatched(&st, nullptr));
+        assert(native_legacy_display_has_confirmed_cycle_frame(0u, true));
+        assert(!native_legacy_display_has_confirmed_cycle_frame(1u, true));
+
+        // 息屏 blank(true) 立即清零确认状态
+        assert(ops->blank(&st, true));
+        assert(!native_legacy_display_has_confirmed_cycle_frame(0u, true));
+
+        // 系统休眠推进 wake_gen=7：旧 gen 拒绝，新帧锁存后 gen=7 确认
+        gHostWakeGen = 7u;
+        sheng_dpu9_note_wake_cycle(7u);
+        assert(ops->blank(&st, false));
+        assert(ops->present(&st, &layer, 1u, false, nullptr));
+        cycleMock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+        assert(ops->pollLatched(&st, nullptr));
+        assert(native_legacy_display_has_confirmed_cycle_frame(7u, true));
+        assert(!native_legacy_display_has_confirmed_cycle_frame(0u, true));
+
+        // stop() 清零确认状态且 started==false 返回 false
+        ops->stop(&st);
+        assert(!native_legacy_display_has_confirmed_cycle_frame(7u, true));
+        gHostWakeGen = 0u;
+    }
+
+    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, owned UBWC companion lifecycle, multi-layer, fast-flip, NV12+QSEED4, VFP DCS, cycle-frame confirm)\n");
     return 0;
 }

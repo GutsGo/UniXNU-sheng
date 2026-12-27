@@ -590,9 +590,25 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     return true;
 }
 
+#ifndef SHENG_DPU9_HOST_TEST
+extern "C" uint32_t sheng_display_standby_wake_gen(void);
+static inline uint32_t dpu9CurrentWakeGen() {
+    return sheng_display_standby_wake_gen();
+}
+#else
+static volatile uint32_t gHostWakeGen = 0u;
+static inline uint32_t dpu9CurrentWakeGen() {
+    return __atomic_load_n(&gHostWakeGen, __ATOMIC_ACQUIRE);
+}
+#endif
+
+// 打包 64 位原子状态：bit 32 = 当前周期已获硬件 CTL_0_FLUSH 锁存确认，低 32 位 = wake_gen。
+static volatile uint64_t gDpu9CycleState = 0ull;
+
 static void dpu9Stop(void *ctx) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return;
+    __atomic_store_n(&gDpu9CycleState, 0ull, __ATOMIC_RELEASE);
     st->started = false;
     st->hasLayout = false;
     st->ubwcReady = false;
@@ -688,6 +704,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     if (blankOn) {
+        __atomic_store_n(&gDpu9CycleState, 0ull, __ATOMIC_RELEASE);
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
         for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
@@ -706,10 +723,15 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
     if ((pending & st->pendingFlushMask) != 0u) return false;
 
+    const uint32_t wasPending = st->pendingFlushMask;
     st->pendingFlushMask = 0u;
     for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
     st->liveKeyCount = st->stagedKeyCount;
     ++st->latches;
+    if (wasPending != 0u && !st->blanked && st->liveKeyCount > 0u) {
+        const uint32_t gen = dpu9CurrentWakeGen();
+        __atomic_store_n(&gDpu9CycleState, (1ull << 32) | uint64_t(gen), __ATOMIC_RELEASE);
+    }
     if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
     if (st->waitCoord.scanoutReleased()) {
@@ -1345,6 +1367,19 @@ void sheng_dpu9_backend_probe(void) {
     const int rc = native_dpu_register_backend(&gShengDpu9Ops);
     native_dpu9_stats[0] = (rc == 0) ? 1 : -2;
 #endif
+}
+
+void sheng_dpu9_note_wake_cycle(uint32_t wake_gen) {
+    (void)wake_gen;
+    __atomic_store_n(&gDpu9CycleState, 0ull, __ATOMIC_RELEASE);
+}
+
+// 为 AppleARMBacklight 提供强定义周期确认接口：仅在硬件 CTL_0_FLUSH 清零且锁存非 blank 帧后返回 true。
+bool native_legacy_display_has_confirmed_cycle_frame(uint32_t wake_gen, bool allow_copy) {
+    (void)allow_copy;
+    if (!gDpu9.started) return false;
+    const uint64_t s = __atomic_load_n(&gDpu9CycleState, __ATOMIC_ACQUIRE);
+    return (s >> 32) != 0u && uint32_t(s) == wake_gen;
 }
 
 const NativeDpuBackendOps *sheng_dpu9_backend_ops(void) {

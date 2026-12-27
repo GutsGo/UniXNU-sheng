@@ -103,6 +103,10 @@ struct StandbyState {
 StandbyState *volatile gState;
 volatile uint32_t gStandbyWaitNeeded;
 volatile uint32_t gMmioReady = 1u;
+volatile uint32_t gWakeGen = 0u;
+
+// 弱隐藏默认桩，避免独立测试或精简构建缺符号；完整构建由 ShengDpu9Backend.cpp 强定义覆盖。
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_dpu9_note_wake_cycle(uint32_t) {}
 
 inline void syncMmioReadyLocked(const StandbyState *st) {
     if (!st) return;
@@ -1042,6 +1046,23 @@ extern "C" bool sheng_display_standby_wait_awake(void) {
 extern "C" bool sheng_display_standby_mmio_ready(void) {
     if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0)) return false;
     return __atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) != 0u;
+}
+
+// 为 AppleARMBacklight 提供强定义 MMIO 就绪与唤醒代际查询，替代 600ms 盲等弱桩。
+extern "C" bool sheng_backlight_display_mmio_ready(void) {
+    return sheng_display_standby_mmio_ready();
+}
+
+extern "C" uint32_t sheng_display_standby_wake_gen(void) {
+    return __atomic_load_n(&gWakeGen, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void sheng_display_standby_sleep_quiesce(void);
+
+extern "C" void sheng_display_standby_sleep_quiesce_gen(uint32_t sleep_gen) {
+    __atomic_store_n(&gWakeGen, sleep_gen, __ATOMIC_RELEASE);
+    sheng_dpu9_note_wake_cycle(sleep_gen);
+    sheng_display_standby_sleep_quiesce();
 }
 
 extern "C" void sheng_display_standby_sleep_quiesce(void) {
