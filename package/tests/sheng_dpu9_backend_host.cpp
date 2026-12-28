@@ -1963,13 +1963,8 @@ int main() {
         assert(ops->start(ops->context, 3048u, 2032u, 120u));
         assert(!native_legacy_display_has_confirmed_cycle_frame(0u, true));
 
-        native_dpu::LayerDesc cycleLayer{};
-        cycleLayer.active = true;
-        cycleLayer.format = native_dpu::kFmtBgra8;
-        cycleLayer.stride = 3048u * 4u;
-        cycleLayer.iova = 0x10000000u;
-        cycleLayer.geom = {0, 0, 3048, 2032, 0, 0, 3048, 2032};
-        cycleLayer.surface = {0x950000000ull, 0x950800000ull, 0x951000000ull, 0x10000000u, 6048u, 1u};
+        native_dpu::LayerDesc cycleLayer = layers[0];
+        cycleLayer.surface.first = 0x950000000ull;
 
         // 提交帧但 CTL_0_FLUSH 尚未清零时不得提前确认
         assert(ops->present(ops->context, &cycleLayer, 1u, false, nullptr));
