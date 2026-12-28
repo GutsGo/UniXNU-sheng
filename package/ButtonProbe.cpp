@@ -9,6 +9,7 @@
 // 0x1000 * EE + 4 * word; in the peripheral 0x10 RT_STS, 0x11 SET_TYPE, 0x12 POLARITY_HIGH, 0x13 POLARITY_LOW, 0x14 LATCHED_CLR, 0x15 EN_SET.
 // The interrupt handler acknowledges and wakes one thread; the thread reads the three levels and reports a change. Nothing polls.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
@@ -25,6 +26,7 @@ extern "C" {
 extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 #endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -48,6 +50,10 @@ br_arbiter gArb;
 int gPon = -1, gGpio = -1;
 uint32_t gApids;
 volatile uint32_t gEvents;
+// 保护 SPMI observer 通道（buttonsIrq 与 buttonsThread 互斥读取 kRtSts）
+IOSimpleLock *gObsLock;
+// 中断上下文锁存电源键按下边沿，防止极快短按在线程读取 kRtSts 前松手而丢键
+volatile uint32_t gPowerPressLatched;
 void (*volatile gSink)(void *, uint32_t);
 // Set by sheng_buttons_sleep_check when the power key woke the system: the thread then reports neither that press nor its release.
 int gSwallowPower;
@@ -113,6 +119,16 @@ void buttonsIrq(void *) {
                 continue;
             }
             const uint32_t status = *apidReg(apid, kIrqStatus);
+            // 先于清除锁存采样电源键实时电平，锁存上升沿（按下），避免极快短按被线程漏检
+            if (apid == gPon && (status & kPowerBit) && gObsLock) {
+                IOSimpleLockLock(gObsLock);
+                uint8_t rt = 0;
+                const int rc = br_read8(gObs.va, &gArb, gPon, kRtSts, &rt);
+                IOSimpleLockUnlock(gObsLock);
+                if (!rc && (rt & kPowerBit)) {
+                    __atomic_store_n(&gPowerPressLatched, 1u, __ATOMIC_RELEASE);
+                }
+            }
             *apidReg(apid, kIrqClear) = status;
             if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
             ours = true;
@@ -137,14 +153,30 @@ void buttonsIrq(void *) {
     thread_wakeup((event_t)&gEvents);
 }
 
+int readRtSts(int apid, uint8_t *out) {
+    int rc = -1;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (gObsLock) {
+            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gObsLock);
+            rc = br_read8(gObs.va, &gArb, apid, kRtSts, out);
+            IOSimpleLockUnlockEnableInterrupt(gObsLock, state);
+        } else {
+            rc = br_read8(gObs.va, &gArb, apid, kRtSts, out);
+        }
+        if (!rc) return 0;
+        IODelay(10);
+    }
+    return rc;
+}
+
 uint32_t pressed() {
     uint8_t pon = 0, gpio = 0xff;
     uint32_t mask = 0;
-    if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
+    if (!readRtSts(gPon, &pon)) {
         if (pon & kPowerBit) mask |= kReportPower;
         if (pon & kResinBit) mask |= kReportVolumeDown;
     }
-    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
+    if (gGpio >= 0 && !readRtSts(gGpio, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
     return mask;
 }
 
@@ -177,6 +209,8 @@ bool setup() {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     native_buttons_stats[0] = 2;
+    gObsLock = IOSimpleLockAlloc();
+    if (!gObsLock) {fail(6, -12); return false;}
     if (!armcpu_spi_attach) {fail(6, -78); return false;}
     // The probe runs before the interrupt controller driver has started (int-228: kIOReturnNotReady at 4 s), so wait for it, up to a minute.
     for (unsigned tries = 0;; ++tries) {
@@ -197,54 +231,100 @@ void buttonsThread(void *, wait_result_t) {
     // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
     uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
+    // 唤醒/休眠后的触点防抖窗口，防止机械按键回弹导致刚亮即灭或刚灭即亮
+    uint64_t cooldownDelta = 0;
+    nanoseconds_to_absolutetime(350ull * NSEC_PER_MSEC, &cooldownDelta);
+    uint64_t wakeCooldownUntil = 0, sleepCooldownUntil = 0;
     // loginwindow disables hotkeys while the lock screen is up and ignores the power key event as a locked-screen poweroff.
-    // When the keybag is locked and the panel is still on, sleep on release directly; with the panel off keep the HID path so
-    // the power key wakes the display.
+    // When the keybag is locked and the panel is still on, sleep on release directly; when the panel is off (including
+    // display-only sleep without PSCI), call requestUserActive directly and swallow HID Power to wake on the first tap.
     bool physicalPowerDown = false;
     bool lockScreenPowerSleep = false;
+    bool wakePowerSwallow = false;
 #endif
     for (;;) {
         uint32_t mask = pressed();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool latchedPowerPress = __atomic_exchange_n(&gPowerPressLatched, 0u, __ATOMIC_ACQ_REL) != 0u;
         const bool physicalPower = (mask & kReportPower) != 0;
         const bool physicalPowerPressed = physicalPower && !physicalPowerDown;
         const bool physicalPowerReleased = !physicalPower && physicalPowerDown;
+        // 若极快短按在线程读取 kRtSts 前就已松手，借助 IRQ 锁存的上升沿补发一次完整点按
+        const bool quickTapPower = !physicalPower && !physicalPowerDown && latchedPowerPress;
         physicalPowerDown = physicalPower;
+        const uint64_t nowAbs0 = mach_absolute_time();
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
+            wakeCooldownUntil = nowAbs0 + cooldownDelta;
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
         }
 #endif
         int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
-        if (swallow) {
+        const bool swallowedThisPass = swallow != 0;
+        if (swallowedThisPass) {
             if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) mask &= ~kReportPower;
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
             lockScreenPowerSleep = false;
+            wakePowerSwallow = false;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (!swallow) {
-            if (physicalPowerPressed) {
-                const bool panelOff = &native_legacy_panel_off &&
-                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
-                if (!panelOff) {
+        if (!swallowedThisPass) {
+            const bool panelOff = (&native_legacy_panel_off &&
+                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) ||
+                                  (&sheng_system_sleeping &&
+                                   __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+            const bool inWakeCooldown = wakeCooldownUntil && nowAbs0 < wakeCooldownUntil;
+            const bool inSleepCooldown = sleepCooldownUntil && nowAbs0 < sleepCooldownUntil;
+            if (physicalPowerPressed || quickTapPower) {
+                if (inSleepCooldown) {
+                    if (physicalPowerPressed) wakePowerSwallow = true;
+                } else if (panelOff || inWakeCooldown) {
+                    // 息屏状态或唤醒防抖窗口内：直接请求用户活动唤醒屏幕，并吞掉本次 HID Power 上报
+                    wakeCooldownUntil = nowAbs0 + cooldownDelta;
+                    powerHoldUntil = 0;
+                    lockScreenPowerSleep = false;
+                    if (physicalPowerPressed) wakePowerSwallow = true;
+                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                        root->requestUserActive(root, "sheng power key");
+                    }
+                } else {
                     bool locked = false;
                     if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
                     else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
-                    if (locked) lockScreenPowerSleep = true;
+                    if (locked) {
+                        if (quickTapPower) {
+                            // 锁屏界面极快短按：直接触发系统休眠
+                            sleepCooldownUntil = nowAbs0 + cooldownDelta;
+                            powerHoldUntil = 0;
+                            if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+                        } else {
+                            lockScreenPowerSleep = true;
+                        }
+                    } else if (quickTapPower) {
+                        // 桌面极快短按：补足按下边沿，由下方 420 ms 保持逻辑拉满时长
+                        mask |= kReportPower;
+                    }
                 }
+            }
+            if (wakePowerSwallow) {
+                mask &= ~kReportPower;
+                if (!physicalPower) wakePowerSwallow = false;
             }
             if (lockScreenPowerSleep) mask &= ~kReportPower;
             if (physicalPowerReleased && lockScreenPowerSleep) {
                 lockScreenPowerSleep = false;
+                sleepCooldownUntil = mach_absolute_time() + cooldownDelta;
                 if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
             }
         }
-        const uint64_t nowAbs = mach_absolute_time();
-        if (!swallow && !lockScreenPowerSleep) {
+        uint64_t nowAbs = mach_absolute_time();
+        bool powerEdgeStarted = false;
+        if (!swallowedThisPass && !lockScreenPowerSleep && !wakePowerSwallow) {
             if ((mask & kReportPower) && !(last & kReportPower)) {
                 powerHoldUntil = nowAbs + powerHoldDelta;
+                powerEdgeStarted = true;
             } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {
                 mask |= kReportPower;
             } else if (!(mask & kReportPower) || nowAbs >= powerHoldUntil) {
@@ -257,6 +337,13 @@ void buttonsThread(void *, wait_result_t) {
             native_buttons_stats[3] = (int32_t)mask;
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // 提交按下报告后再重新起算 420 ms，防止 HID workloop 排队压缩按压时长导致低于 loginwindow 350 ms 阈值
+            if (powerEdgeStarted) {
+                nowAbs = mach_absolute_time();
+                powerHoldUntil = nowAbs + powerHoldDelta;
+            }
+#endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
@@ -300,6 +387,7 @@ extern "C" int sheng_buttons_sleep_check(void) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     if (wake) {
+        __atomic_store_n(&gPowerPressLatched, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
     }
