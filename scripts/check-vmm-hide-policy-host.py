@@ -21,10 +21,10 @@ PATCH = (ROOT.parent / 'UniXNU' / 'profiles' / 'os' / 'macos-27.3-26C5035r' / 'p
 # ControlCenter (whose AirPlayReceiverKit refuses to start the receiver while kern.hv_vmm_present reads 1),
 # wifip2pd (which rejects all XPC clients for AWDL/AirDrop while kern.hv_vmm_present reads 1), and
 # Weather/WeatherWidget (whose VFX.framework disables Tier-2 argument-buffer encoding while kern.hv_vmm_present reads 1).
-# WindowServer must see the physical internal display to offer independent YUV planes.
+# WindowServer 在单层 DPU 稳定模式（dpu-layers=1）下暂不隐藏 VMM，避免 GPLite 多层路径触发 Chrome 视频页卡死与弹幕掉帧。
 REQUIRED = ('adid', 'fairplayd', 'fairplaydeviceidentityd', 'akd', 'corebrightnessd', 'apsd', 'identityservicesd',
             'imagent', 'AirPlayXPCHelper', 'AirPlayUIAgent', 'sharingd', 'rapportd', 'ControlCenter', 'wifip2pd',
-            'Weather', 'WeatherWidget', 'WindowServer')
+            'Weather', 'WeatherWidget')
 # Readers that must keep seeing the virtual machine (AMFI reads the device tree; these read the sysctl).
 NOT_HIDDEN = ('WindowServerHelper', 'windowserver', 'WindowServe', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver', 'wifip2p',
               'WeatherApp', 'WeatherIntents')
