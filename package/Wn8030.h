@@ -249,6 +249,24 @@ static inline int wn8030_is_typing_key(const uint8_t report[WN8030_KEYBOARD_REPO
     return 0;
 }
 
+/* 检查键盘 HID 报告是否包含任意按下键（修饰键 byte 1 或普通键 bytes 3..8），用于追踪残留未释放按键。 */
+static inline int wn8030_keyboard_any_down(const uint8_t report[WN8030_KEYBOARD_REPORT])
+{
+    if (!report || report[0] != WN8030_KEYBOARD_ID) return 0;
+    if (report[1] != 0u) return 1;
+    for (unsigned i = 3u; i < WN8030_KEYBOARD_REPORT; ++i) {
+        if (report[i] != 0u) return 1;
+    }
+    return 0;
+}
+
+/* 检查 Consumer 媒体键 HID 报告是否包含任意按下键（bytes 1..2）。 */
+static inline int wn8030_consumer_any_down(const uint8_t report[WN8030_CONSUMER_REPORT])
+{
+    if (!report || report[0] != WN8030_CONSUMER_ID) return 0;
+    return (report[1] != 0u || report[2] != 0u) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

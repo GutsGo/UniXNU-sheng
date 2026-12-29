@@ -94,6 +94,9 @@ extern "C" {
 extern volatile uint32_t sheng_audio_mic_active __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
+#endif
 }
 
 namespace {
@@ -160,6 +163,7 @@ struct Keyboard {
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
     bool inputEnabled, lid, tablet, caps, hallPending;
     bool backlightIdleOff, lastBlanked, detachPending;
+    bool keyboardKeysDown, consumerKeysDown, lastKeybagLocked;
     uint8_t cyclePhase;           // 0 normal, 1 fallback VBUS off (350 ms), 2 fallback VBUS on (450 ms)
     uint32_t authSinceEpoch, coverCycles;
     uint64_t hallDue, hallPoll;   // milliseconds
@@ -509,11 +513,29 @@ IOService *createHid() {
 void releaseInputs() {
     uint8_t keyboard[WN8030_KEYBOARD_REPORT], consumer[WN8030_CONSUMER_REPORT], touchpad[WN8030_TOUCHPAD_REPORT];
     wn8030_release_reports(keyboard, consumer, touchpad);
+    gKb->keyboardKeysDown = false;
+    gKb->consumerKeysDown = false;
     IOService *hid = gKb->hid;
     if (!hid) return;
     sheng_keyboard_cover_input(hid, keyboard, sizeof keyboard);
     sheng_keyboard_cover_input(hid, consumer, sizeof consumer);
     sheng_keyboard_cover_input(hid, touchpad, sizeof touchpad);
+}
+
+// 仅在检测到键盘或媒体键存在未释放按键时补发全 0 释放报告，避免息屏/亮屏/Touch ID 解锁边界残留幽灵连发。
+void releaseStuckKeys() {
+    Keyboard *kb = gKb;
+    if (!kb->keyboardKeysDown && !kb->consumerKeysDown) return;
+    uint8_t keyboard[WN8030_KEYBOARD_REPORT], consumer[WN8030_CONSUMER_REPORT], touchpad[WN8030_TOUCHPAD_REPORT];
+    wn8030_release_reports(keyboard, consumer, touchpad);
+    const bool relKb = kb->keyboardKeysDown;
+    const bool relCon = kb->consumerKeysDown;
+    kb->keyboardKeysDown = false;
+    kb->consumerKeysDown = false;
+    IOService *hid = kb->hid;
+    if (!hid) return;
+    if (relKb) sheng_keyboard_cover_input(hid, keyboard, sizeof keyboard);
+    if (relCon) sheng_keyboard_cover_input(hid, consumer, sizeof consumer);
 }
 
 bool screenExplicitlyBlanked() {
@@ -581,6 +603,7 @@ void attachCover() {
     kb->caps = false;                 // the controller keeps the Caps Lock LED between attaches; the system starts with it off
     kb->service.statePending = true;
     if (!kb->hid) kb->hid = createHid();
+    releaseStuckKeys();
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
     else bump(8, 1 << 24);
     kb->service.keepalive = now;
@@ -634,6 +657,7 @@ void resumeCover() {
     kb->lastInputMs = now;
     kb->service.statePending = true;
     kb->service.keepalive = now;
+    releaseStuckKeys();
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~2;
@@ -927,6 +951,8 @@ bool handleFrame() {
                 tickleUserActivity(now64);
             }
             sheng_keyboard_cover_input(kb->hid, f.kind == Wn8030Touchpad ? touchpad : f.report, f.length);
+            if (f.kind == Wn8030Keyboard) kb->keyboardKeysDown = wn8030_keyboard_any_down(f.report) != 0;
+            else if (f.kind == Wn8030Consumer) kb->consumerKeysDown = wn8030_consumer_any_down(f.report) != 0;
             bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);
         }
         break;
@@ -1007,7 +1033,8 @@ struct KeyboardIO {
     bool read() const {
         if (!handleFrame()) return false;
         // Drain back-to-back queued frames when WN8030 holds active-low GPIO 62 down.
-        for (unsigned extra = 0; extra < 2u && !(rd32(pin(PinIrq), kIo) & 1u); ++extra) {
+        // 唤醒瞬间可能连续吐出多帧（加速度/状态/触控/按键），放宽排空上限避免 KeyUp 帧滞留到 1s 轮询触发连发。
+        for (unsigned extra = 0; extra < 16u && !(rd32(pin(PinIrq), kIo) & 1u); ++extra) {
             IODelay(20);
             if (!handleFrame()) break;
         }
@@ -1063,7 +1090,10 @@ void serve() {
             // Heal a missed rising edge or cleared INTR_CFG when active-low GPIO 62 stays asserted.
             if (kb->cyclePhase == 0 && !(rd32(pin(PinIrq), kIo) & 1u)) {
                 wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) | 1u);
-                handleFrame();
+                for (unsigned extra = 0; extra < 16u && !(rd32(pin(PinIrq), kIo) & 1u); ++extra) {
+                    if (!handleFrame()) break;
+                    IODelay(20);
+                }
             }
             kb->hallPoll = nowMs() + kHallPollMs;
         }
@@ -1096,9 +1126,19 @@ void serve() {
         const bool blankNow = displayBlanked();
         if (blankNow != kb->lastBlanked) {
             kb->lastBlanked = blankNow;
+            // 息屏或亮屏切换时释放任何残留按键，防止休眠窗口丢失 KeyUp 导致唤醒解锁后卡键连发。
+            releaseStuckKeys();
             if (!blankNow) {kb->backlightIdleOff = false; kb->lastInputMs = nowMs();}
             kb->service.statePending = kb->link.attached;
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool lockedNow = &native_aks_keybag_locked_fast && native_aks_keybag_locked_fast() != 0;
+        if (kb->lastKeybagLocked && !lockedNow) {
+            // 锁屏刚解锁（Touch ID 或密码）瞬间清理残留未释放按键，防止焦点回到桌面后幽灵按键连发。
+            releaseStuckKeys();
+        }
+        kb->lastKeybagLocked = lockedNow;
+#endif
         takeToken();
         const uint64_t tNow = nowMs();
         if (kb->link.attached && kb->inputEnabled && kb->backlight > 0 && !kb->backlightIdleOff &&
@@ -1148,6 +1188,13 @@ void serve() {
             const uint64_t idleDue = kb->lastInputMs + WN8030_BACKLIGHT_IDLE_MS;
             if (idleDue < due) due = idleDue;
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // 仅在锁屏且存在未释放按键的罕见情况下以 100 ms 巡检解锁边界，确保 Touch ID 解锁瞬间立刻释放，平时零额外唤醒。
+        if (kb->lastKeybagLocked && (kb->keyboardKeysDown || kb->consumerKeysDown)) {
+            const uint64_t unlockWatchDue = tNow + 100u;
+            if (unlockWatchDue < due) due = unlockWatchDue;
+        }
+#endif
         const uint64_t current = nowMs();
         assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
         if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||

@@ -214,6 +214,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         gSource = ShengWakeNone;
         gLidClosedAtSleep = lidClosed();
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+        // 休眠前立即唤醒键盘线程清理残留按键并关闭指示灯/背光。
+        if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         const uint64_t freshState = sheng_sleep_state_pack(sleepGen, 0u);
         __atomic_store_n(&gSleepGenState, freshState, __ATOMIC_RELEASE);
         // Catch a lid-open that raced between capturing gLidClosedAtSleep and publishing sleepGen.

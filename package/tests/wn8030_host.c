@@ -636,7 +636,18 @@ int main(int argc, char **argv)
 
         const uint8_t mod_only[WN8030_KEYBOARD_REPORT] = {WN8030_KEYBOARD_ID, 0x08, 0, 0, 0, 0, 0, 0, 0};
         const uint8_t key_a[WN8030_KEYBOARD_REPORT]    = {WN8030_KEYBOARD_ID, 0x00, 0, 0x04, 0, 0, 0, 0, 0};
+        const uint8_t key_empty[WN8030_KEYBOARD_REPORT] = {WN8030_KEYBOARD_ID, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t key_bad[WN8030_KEYBOARD_REPORT]   = {0x99, 0x01, 0, 0x04, 0, 0, 0, 0, 0};
         CHECK(!wn8030_is_typing_key(mod_only) && wn8030_is_typing_key(key_a));
+        CHECK(wn8030_keyboard_any_down(mod_only) && wn8030_keyboard_any_down(key_a));
+        CHECK(!wn8030_keyboard_any_down(key_empty) && !wn8030_keyboard_any_down(key_bad) && !wn8030_keyboard_any_down(NULL));
+
+        const uint8_t con_empty[WN8030_CONSUMER_REPORT] = {WN8030_CONSUMER_ID, 0x00, 0x00};
+        const uint8_t con_lo[WN8030_CONSUMER_REPORT]    = {WN8030_CONSUMER_ID, 0xe9, 0x00};
+        const uint8_t con_hi[WN8030_CONSUMER_REPORT]    = {WN8030_CONSUMER_ID, 0x00, 0x02};
+        const uint8_t con_bad[WN8030_CONSUMER_REPORT]   = {0x99, 0xe9, 0x00};
+        CHECK(!wn8030_consumer_any_down(con_empty) && wn8030_consumer_any_down(con_lo) && wn8030_consumer_any_down(con_hi));
+        CHECK(!wn8030_consumer_any_down(con_bad) && !wn8030_consumer_any_down(NULL));
     }
     printf("PASS WN8030: %u checks\n", checks);
     return 0;
