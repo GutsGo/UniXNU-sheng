@@ -44,6 +44,7 @@ extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[THERMAL_GROUPS] __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 // Weak default (0) so static kernel linking succeeds when no sleep-state publisher is linked;
 // overridden automatically by a strong definition (e.g. ShengSleep.cpp) when present.
@@ -174,7 +175,7 @@ unsigned currentLevel(bool sampleProbe) {
     return level;
 }
 
-// Snapshot current board temperatures for read-only virtual AppleSMC queries. Called with gLock held.
+// Snapshot current board temperatures & real-time power for read-only virtual AppleSMC queries. Called with gLock held.
 void readVirtualSmcSensors(ShengVsmcSensors *out) {
     out->cpu_d0_mc = THERMAL_NONE;
     out->cpu_d1_mc = THERMAL_NONE;
@@ -183,6 +184,9 @@ void readVirtualSmcSensors(ShengVsmcSensors *out) {
     out->batt_mc = THERMAL_NONE;
     out->skin_mc = THERMAL_NONE;
     out->board_cpu_mc = THERMAL_NONE;
+    out->batt_mw = SHENG_VSMC_POWER_NONE;
+    out->dcin_mw = SHENG_VSMC_POWER_NONE;
+    out->sys_mw = SHENG_VSMC_POWER_NONE;
     const bool sleeping = __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
     const uint64_t now = mach_absolute_time();
     if (&native_thermal_info[0] && &native_thermal_now[0]) {
@@ -211,6 +215,24 @@ void readVirtualSmcSensors(ShengVsmcSensors *out) {
             if (bcpu > -40000 && bcpu < 150000) out->board_cpu_mc = bcpu;
         }
     }
+    // 汇总实时电池/DC-In/整机功耗（全部来自内核内存快照，不阻塞也不触碰硬件总线）
+    const int32_t battStage = &native_battery_stats[0] ? native_battery_stats[0] : 0;
+    const int32_t battFlags = &native_battery_stats[0] ? native_battery_stats[5] : 0;
+    const int32_t battMv    = &native_battery_stats[0] ? native_battery_stats[2] : 0;
+    const int32_t battMa    = &native_battery_stats[0] ? native_battery_stats[3] : 0;
+    const int32_t usbOnline = &native_charger_stats[0] ? native_charger_stats[0] : -1;
+    const int32_t usbMv     = &native_charger_stats[0] ? native_charger_stats[6] : 0;
+    const int32_t usbMa     = &native_charger_stats[0] ? native_charger_stats[7] : 0;
+    const int32_t pumpOk0   = &native_charger_auth_stats[0] ? native_charger_auth_stats[22] : 0;
+    const int32_t pumpOk1   = &native_charger_auth_stats[0] ? native_charger_auth_stats[23] : 0;
+    const int32_t pumpI0    = &native_charger_auth_stats[0] ? native_charger_auth_stats[24] : 0;
+    const int32_t pumpI1    = &native_charger_auth_stats[0] ? native_charger_auth_stats[25] : 0;
+    const int32_t pumpMv    = &native_charger_auth_stats[0] ? native_charger_auth_stats[26] : 0;
+    sheng_vsmc_compute_power_mw(
+        battStage, battFlags, battMv, battMa,
+        usbOnline, usbMv, usbMa,
+        pumpOk0, pumpOk1, pumpI0, pumpI1, pumpMv,
+        out);
 }
 }  // namespace
 
@@ -346,6 +368,7 @@ class AppleSMCClient : public IOUserClient {
         ShengVsmcSensors sensors = {
             THERMAL_NONE, THERMAL_NONE, THERMAL_NONE, THERMAL_NONE,
             THERMAL_NONE, THERMAL_NONE, THERMAL_NONE,
+            SHENG_VSMC_POWER_NONE, SHENG_VSMC_POWER_NONE, SHENG_VSMC_POWER_NONE,
         };
         if (gLock) {
             IOLockLock(gLock);

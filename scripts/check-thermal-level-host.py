@@ -310,6 +310,7 @@ volatile uint32_t native_thermal_info[9] = {2, 1, 0, 0, 0, 0, 0, 0, 0};
 volatile int32_t native_thermal_now[8] = {50000, 50000, 50000, 50000, 50000, 50000, 50000, 50000};
 volatile int32_t native_battery_stats[16] = {4, 80, 4100, 0, 3200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 volatile int32_t native_charger_stats[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+volatile int32_t native_charger_auth_stats[32] = {0};
 volatile int32_t native_charge_thermal_stats[16] = {0x7, 33500, 32800, 44250, 33100, 39000, 22000, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 void sheng_thermal_sample(void) { native_thermal_info[1] = native_thermal_info[1] + 1; }
 }
@@ -562,8 +563,8 @@ int main() {
     req.data8 = SHENG_SMC_CMD_READ_KEY;
     assert(smcCall(req).result == SHENG_SMC_KEY_NOT_FOUND);
 
-    // Pure-integer IEEE-754 flt encoding bit-for-bit matches hardware float across 0, negative, fractional, and high temps.
-    const int32_t fltCases[] = {0, 1, -1, 500, -12500, 36666, 48750, 74500, 99999, 127000, -40000};
+    // Pure-integer IEEE-754 flt encoding bit-for-bit matches hardware float across 0, negative, fractional, high temps, and 250W power.
+    const int32_t fltCases[] = {0, 1, -1, 500, -12500, 36666, 48750, 74500, 99999, 127000, 250000, -40000};
     for (int32_t mc : fltCases) {
         uint8_t got[4] = {};
         sheng_vsmc_encode_flt(mc, got);
@@ -583,9 +584,62 @@ int main() {
     assert(resp.result == SHENG_SMC_OK && native_thermal_info[1] == samplesBeforeSleepSmc);
     sheng_system_sleeping = 0;
 
+    // 8. Virtual AppleSMC power keys (PB0R / PDTR / PSTR, flt Watts):
+    auto readFlt = [&](uint32_t k) {
+        ShengSmcKeyData r = {};
+        r.key = k;
+        r.data8 = SHENG_SMC_CMD_READ_KEY;
+        ShengSmcKeyData o = smcCall(r);
+        assert(o.result == SHENG_SMC_OK && o.keyInfo.dataType == SHENG_SMC_TYPE_FLT && o.keyInfo.dataSize == 4u);
+        float v = 0.0f;
+        std::memcpy(&v, o.bytes, 4);
+        return v;
+    };
+
+    // 8a. Plugged in bypass hold: VBUS=8800 mV, I_usb=700 mA -> PDTR=6.16 W, PB0R=0.0 W, PSTR=6.16 W.
+    native_battery_stats[0] = 4; native_battery_stats[5] = 0x3; native_battery_stats[2] = 4290; native_battery_stats[3] = 0;
+    native_charger_stats[0] = 1; native_charger_stats[6] = 8800; native_charger_stats[7] = 700;
+    native_charger_auth_stats[22] = 1; native_charger_auth_stats[23] = 1;
+    native_charger_auth_stats[24] = 0; native_charger_auth_stats[25] = 0; native_charger_auth_stats[26] = 8800;
+    const float pdtrBypass = readFlt(SHENG_SMC_FOURCC('P', 'D', 'T', 'R'));
+    const float pb0rBypass = readFlt(SHENG_SMC_FOURCC('P', 'B', '0', 'R'));
+    const float pstrBypass = readFlt(SHENG_SMC_FOURCC('P', 'S', 'T', 'R'));
+    assert(pdtrBypass > 6.15f && pdtrBypass < 6.17f);
+    assert(pb0rBypass > -0.01f && pb0rBypass < 0.01f);
+    assert(pstrBypass > 6.15f && pstrBypass < 6.17f);
+
+    // 8b. Unplugged battery discharge: USB off, batt=4100 mV, I=-1500 mA -> PDTR=0 W, PB0R=-6.15 W, PSTR=6.15 W.
+    native_charger_stats[0] = 0; native_charger_stats[6] = 0; native_charger_stats[7] = 0;
+    native_battery_stats[2] = 4100; native_battery_stats[3] = -1500;
+    assert(readFlt(SHENG_SMC_FOURCC('P', 'D', 'T', 'R')) == 0.0f);
+    const float pb0rDis = readFlt(SHENG_SMC_FOURCC('P', 'B', '0', 'R'));
+    const float pstrDis = readFlt(SHENG_SMC_FOURCC('P', 'S', 'T', 'R'));
+    assert(pb0rDis < -6.14f && pb0rDis > -6.16f);
+    assert(pstrDis > 6.14f && pstrDis < 6.16f);
+
+    // 8c. PPS fast charge with dual charge pumps: main 9V*1A (9W) + pumps 9V*(1.5A+1.5A) (27W) = 36W; batt 4.2V*7A = 29.4W -> PSTR=6.6W.
+    native_charger_stats[0] = 1; native_charger_stats[6] = 9000; native_charger_stats[7] = 1000;
+    native_charger_auth_stats[22] = 1; native_charger_auth_stats[23] = 1;
+    native_charger_auth_stats[24] = 1500; native_charger_auth_stats[25] = 1500; native_charger_auth_stats[26] = 9000;
+    native_battery_stats[2] = 4200; native_battery_stats[3] = 7000;
+    const float pdtrFast = readFlt(SHENG_SMC_FOURCC('P', 'D', 'T', 'R'));
+    const float pb0rFast = readFlt(SHENG_SMC_FOURCC('P', 'B', '0', 'R'));
+    const float pstrFast = readFlt(SHENG_SMC_FOURCC('P', 'S', 'T', 'R'));
+    assert(pdtrFast > 35.9f && pdtrFast < 36.1f);
+    assert(pb0rFast > 29.3f && pb0rFast < 29.5f);
+    assert(pstrFast > 6.5f && pstrFast < 6.7f);
+
+    // 8d. Unavailable stats return kSMCKeyNotFound (0x84), writes to PSTR rejected with 0x85.
+    native_battery_stats[0] = 0; native_charger_stats[0] = -1;
+    req.key = SHENG_SMC_FOURCC('P', 'S', 'T', 'R');
+    req.data8 = SHENG_SMC_CMD_READ_KEY;
+    assert(smcCall(req).result == SHENG_SMC_KEY_NOT_FOUND);
+    req.data8 = SHENG_SMC_CMD_WRITE_KEY;
+    assert(smcCall(req).result == SHENG_SMC_NOT_WRITABLE);
+
     delete gLock;
     gLock = nullptr;
-    std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate + virtual AppleSMC)\n");
+    std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate + virtual AppleSMC + power keys)\n");
     return 0;
 }
 """

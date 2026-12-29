@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Pure-C read-only virtual AppleSMC protocol helpers (80-byte LP64/arm64 SMCKeyData_t ABI).
- * Exposes real SM8550 TSENS CPU/GPU die temperatures, battery temperature, and board/skin NTC
- * thermistors to macOS monitoring tools (LemonMonitor, Stats, iStat Menus) while strictly
- * rejecting writes and returning kSMCKeyNotFound (0x84) for all unimplemented power/battery
- * control keys so powerd/IOPMrootDomain stay on ShengBattery and AppleSMCSensorDispatcher. */
+ * Exposes real SM8550 TSENS CPU/GPU die temperatures, battery temperature, board/skin NTC
+ * thermistors, and battery/DC-in/system power telemetry (PB0R/PDTR/PSTR, flt Watts) to macOS
+ * monitoring tools (LemonMonitor, Stats, iStat Menus, iStat) while strictly rejecting writes
+ * and returning kSMCKeyNotFound (0x84) for all unimplemented power/battery control keys so
+ * powerd/IOPMrootDomain stay on ShengBattery and AppleSMCSensorDispatcher. */
 #ifndef SHENG_VIRTUAL_SMC_H
 #define SHENG_VIRTUAL_SMC_H
 
@@ -111,7 +112,10 @@ _Static_assert(offsetof(ShengSmcKeyData, data32) == 44, "SMCKeyData_t.data32 off
 _Static_assert(offsetof(ShengSmcKeyData, bytes) == 48, "SMCKeyData_t.bytes offset");
 #endif
 
-/* Live thermal snapshot fed into virtual SMC queries (all temperatures in millidegrees C, or THERMAL_NONE). */
+#define SHENG_VSMC_POWER_NONE INT32_MIN
+
+/* Live thermal & power snapshot fed into virtual SMC queries
+ * (temperatures in millidegrees C or THERMAL_NONE; powers in milliwatts or SHENG_VSMC_POWER_NONE). */
 typedef struct {
     int32_t cpu_d0_mc;    /* A510 E-cluster die temp */
     int32_t cpu_d1_mc;    /* Gold A715/A710 cluster die temp */
@@ -120,6 +124,9 @@ typedef struct {
     int32_t batt_mc;      /* Battery pack temp */
     int32_t skin_mc;      /* Chassis virtual skin temp */
     int32_t board_cpu_mc; /* Motherboard CPU NTC temp */
+    int32_t batt_mw;      /* Battery net power in mW (+charging, -discharging, 0 bypass) */
+    int32_t dcin_mw;      /* DC-In / USB adapter real-time input power in mW (>= 0) */
+    int32_t sys_mw;       /* System total real-time power in mW (>= 0) */
 } ShengVsmcSensors;
 
 enum {
@@ -133,6 +140,9 @@ enum {
     SHENG_VSMC_SRC_BATT      = 7u,
     SHENG_VSMC_SRC_SKIN      = 8u,
     SHENG_VSMC_SRC_BOARD_CPU = 9u,
+    SHENG_VSMC_SRC_PWR_BATT  = 10u,
+    SHENG_VSMC_SRC_PWR_DCIN  = 11u,
+    SHENG_VSMC_SRC_PWR_SYS   = 12u,
 };
 
 typedef struct {
@@ -142,10 +152,13 @@ typedef struct {
     uint8_t  source;
 } ShengVsmcEntry;
 
-/* Sorted canonical read-only sensor keys (Apple Silicon Tp/Tg `flt ` + universal TC/TG/TB/Ts `sp78`). */
+/* Sorted canonical read-only sensor keys (power PB0R/PDTR/PSTR `flt ` + Apple Silicon Tp/Tg `flt ` + universal TC/TG/TB/Ts `sp78`). */
 static const ShengVsmcEntry kShengVsmcKeys[] SHENG_VSMC_RO_CONST = {
     { SHENG_SMC_FOURCC('#', 'K', 'E', 'Y'), SHENG_SMC_TYPE_UI32, 4u, SHENG_VSMC_SRC_KEY_COUNT },
     { SHENG_SMC_FOURCC('F', 'N', 'u', 'm'), SHENG_SMC_TYPE_UI8,  1u, SHENG_VSMC_SRC_FAN_COUNT },
+    { SHENG_SMC_FOURCC('P', 'B', '0', 'R'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_PWR_BATT },
+    { SHENG_SMC_FOURCC('P', 'D', 'T', 'R'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_PWR_DCIN },
+    { SHENG_SMC_FOURCC('P', 'S', 'T', 'R'), SHENG_SMC_TYPE_FLT,  4u, SHENG_VSMC_SRC_PWR_SYS },
     { SHENG_SMC_FOURCC('T', 'B', '0', 'T'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_BATT },
     { SHENG_SMC_FOURCC('T', 'B', '1', 'T'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_BATT },
     { SHENG_SMC_FOURCC('T', 'C', '0', 'D'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_CPU_D2 },
@@ -161,6 +174,67 @@ static const ShengVsmcEntry kShengVsmcKeys[] SHENG_VSMC_RO_CONST = {
     { SHENG_SMC_FOURCC('T', 's', '0', 'S'), SHENG_SMC_TYPE_SP78, 2u, SHENG_VSMC_SRC_BOARD_CPU },
 };
 #define SHENG_VSMC_KEY_COUNT ((uint32_t)(sizeof(kShengVsmcKeys) / sizeof(kShengVsmcKeys[0])))
+
+/* Compute real-time battery, DC-In, and system total power in milliwatts from ShengBattery snapshots. */
+static inline void sheng_vsmc_compute_power_mw(
+    int32_t batt_stage,
+    int32_t batt_flags,
+    int32_t batt_mv,
+    int32_t batt_ma,
+    int32_t usb_online,
+    int32_t usb_mv,
+    int32_t usb_ma,
+    int32_t pump_ok0,
+    int32_t pump_ok1,
+    int32_t pump_i0_ma,
+    int32_t pump_i1_ma,
+    int32_t pump_mv,
+    ShengVsmcSensors *out)
+{
+    if (!out) return;
+    out->batt_mw = SHENG_VSMC_POWER_NONE;
+    out->dcin_mw = SHENG_VSMC_POWER_NONE;
+    out->sys_mw  = SHENG_VSMC_POWER_NONE;
+
+    int batt_valid = 0;
+    if (batt_stage >= 3 && (batt_flags & 1) != 0 &&
+        batt_mv > 2000 && batt_mv < 20000 &&
+        batt_ma > -30000 && batt_ma < 30000) {
+        const int64_t mw = ((int64_t)batt_mv * (int64_t)batt_ma) / 1000;
+        out->batt_mw = (int32_t)mw;
+        batt_valid = 1;
+    }
+
+    int dcin_valid = 0;
+    if (usb_online == 0) {
+        out->dcin_mw = 0;
+        dcin_valid = 1;
+    } else if (usb_online > 0 && usb_mv > 0 && usb_mv < 30000 && usb_ma >= 0 && usb_ma < 20000) {
+        int64_t mw = ((int64_t)usb_mv * (int64_t)usb_ma) / 1000;
+        if (pump_mv > 0 && pump_mv < 30000) {
+            int64_t pump_ma = 0;
+            if (pump_ok0 > 0 && pump_i0_ma > 0 && pump_i0_ma < 20000) pump_ma += pump_i0_ma;
+            if (pump_ok1 > 0 && pump_i1_ma > 0 && pump_i1_ma < 20000) pump_ma += pump_i1_ma;
+            mw += ((int64_t)pump_mv * pump_ma) / 1000;
+        }
+        if (mw < 0) mw = 0;
+        if (mw > 250000) mw = 250000;
+        out->dcin_mw = (int32_t)mw;
+        dcin_valid = 1;
+    }
+
+    if (dcin_valid && batt_valid) {
+        /* 能量守恒：整机功耗 = DC-In 输入功率 - 电池净充入功率（放电时 batt_mw < 0，减负得正） */
+        int64_t net = (int64_t)out->dcin_mw - (int64_t)out->batt_mw;
+        if (net < 0) net = 0;
+        if (net > 250000) net = 250000;
+        out->sys_mw = (int32_t)net;
+    } else if (batt_valid && out->batt_mw < 0) {
+        out->sys_mw = -out->batt_mw;
+    } else if (dcin_valid && out->dcin_mw > 0) {
+        out->sys_mw = out->dcin_mw;
+    }
+}
 
 static inline int32_t sheng_vsmc_cpu_max_mc(const ShengVsmcSensors *s)
 {
@@ -184,6 +258,9 @@ static inline int32_t sheng_vsmc_resolve_mc(uint8_t src, const ShengVsmcSensors 
     case SHENG_VSMC_SRC_BATT:      return s->batt_mc;
     case SHENG_VSMC_SRC_SKIN:      return s->skin_mc;
     case SHENG_VSMC_SRC_BOARD_CPU: return s->board_cpu_mc;
+    case SHENG_VSMC_SRC_PWR_BATT:  return s->batt_mw;
+    case SHENG_VSMC_SRC_PWR_DCIN:  return s->dcin_mw;
+    case SHENG_VSMC_SRC_PWR_SYS:   return s->sys_mw;
     default:                       return THERMAL_NONE;
     }
 }
