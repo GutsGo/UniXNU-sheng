@@ -161,6 +161,21 @@ static void send_enable(void)
     native_als_stats[1] = 5;
 }
 
+/* 平台深睡时关闭 ADSP ALS 光感流，避免睡眠期间 ADSP 以 26 Hz 持续唤醒；唤醒后立即恢复。 */
+void sheng_als_sleep_quiesce(int sleeping)
+{
+    if (!gAls.mode || !gAls.svc_up) return;
+    if (sleeping) {
+        uint8_t pb[128];
+        if (gAls.sensor_enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof pb, gAls.als_suid);
+            if (n && send_pb(pb, n) == 0) gAls.sensor_enabled = 0;
+        }
+    } else {
+        if (gAls.has_suid) send_enable();
+    }
+}
+
 /* Keep the sensor stream alive under APSS NO_WAKEUP delivery when the panel turns off so
  * ALS resumes immediately on wake without a separate ADSP-thread timer or polling loop. */
 

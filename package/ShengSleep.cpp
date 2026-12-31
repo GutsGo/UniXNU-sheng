@@ -53,8 +53,8 @@ extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((
 extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));   // ButtonProbe.cpp
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
-extern "C" void sheng_als_sleep_quiesce(int sleeping) __attribute__((weak_import));         // ShengAls.c
-extern "C" void sheng_orient_sleep_quiesce(int sleeping) __attribute__((weak_import));      // ShengOrient.c
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_als_sleep_quiesce(int sleeping);
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_orient_sleep_quiesce(int sleeping);
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
 extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__((weak_import)); // AppleARMBacklight.cpp
@@ -286,8 +286,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
         if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
         if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
-        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(1);
-        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(1);
+        sheng_als_sleep_quiesce(1);
+        sheng_orient_sleep_quiesce(1);
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
@@ -312,8 +312,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
-        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(0);
-        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(0);
+        sheng_orient_sleep_quiesce(0);
+        sheng_als_sleep_quiesce(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity.
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -340,8 +340,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
-        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(0);
-        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(0);
+        sheng_orient_sleep_quiesce(0);
+        sheng_als_sleep_quiesce(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity (zero logging between).
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -419,6 +419,14 @@ extern "C" __attribute__((weak, visibility("hidden"))) void sheng_display_standb
 
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t sheng_display_standby_wake_gen(void) {
     return 0u;
+}
+
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_als_sleep_quiesce(int sleeping) {
+    (void)sleeping;
+}
+
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_orient_sleep_quiesce(int sleeping) {
+    (void)sleeping;
 }
 
 namespace {
