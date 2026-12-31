@@ -13,7 +13,7 @@ diff --git a/QcomDwc3.cpp b/QcomDwc3.cpp
 index 6d7f65b..97950e3 100644
 --- a/QcomDwc3.cpp
 +++ b/QcomDwc3.cpp
-@@ -1716,6 +1716,61 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse)
+@@ -1689,6 +1689,61 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse)
      return ok ? 0 : -5;
  }
  extern "C" void qcom_dwc3_host_load(int result) {native_usb_stats[46] = (uint32_t)result << 16;}
@@ -72,6 +72,6 @@ index 6d7f65b..97950e3 100644
 +    resetAndInitEusb2Phy();
 +    if (native_wifi_logf) native_wifi_logf(6, "usb: cold resume ld15=%d repeater=%d host=%d", rail ? 1 : 0, rep ? 1 : 0, host ? 1 : 0);
 +}
- extern "C" bool qcom_dwc3_usb_host_attached(void) {
-     const bool canReadRegs = gGlobals.va != nullptr &&
-                              !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
+ // The USB-C owner on the PMIC channel; the board's battery service owns the channel and its work loop, and calls these there.
+ extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {return ucsi_start(&gUcsi, out);}
+ static void ucsiStats() {
