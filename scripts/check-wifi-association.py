@@ -51,6 +51,16 @@ prefix = r'''
 #include "ShengPowerPolicy.h"
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 static volatile uint32_t gPowerSaveMode;
+static volatile uint32_t gSleepStatusValid;
+static nw_wifi_status gSleepStatus;
+static volatile uint32_t gColdStarting;
+static bool gDeferredScanPending;
+static uint32_t gDeferredScanCount, gDeferredScanSsidLen;
+static uint32_t gDeferredScanMhz[64];
+static uint8_t gDeferredScanSsid[32];
+static bool gDeferredJoinPending, gDeferredJoinHasBssid;
+static uint32_t gDeferredJoinSsidLen, gDeferredJoinKeyLen, gDeferredJoinCipher, gDeferredJoinReqLen;
+static uint8_t gDeferredJoinSsid[32], gDeferredJoinBssid[6], gDeferredJoinKey[64];
 static uint64_t gLastPsScanMs;
 static uint64_t mock_now_ms = 100000;
 static int mock_bss_count, pool_trims;

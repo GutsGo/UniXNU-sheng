@@ -1,0 +1,23 @@
+From f8c9f3758cbe7a3f85aac1d0f7ff1a312f4c8ca6 Mon Sep 17 00:00:00 2001
+From: lihaoyun6 <lihaoyun11@gmail.com>
+Date: Fri, 1 Jan 2027 00:15:59 +0800
+Subject: [PATCH] perf(ufs): enable Auto-Hibernate 8 by default at 50 ms
+
+Keep the boot argument override, but default to enabling UFS Auto-Hibernate 8 on controllers that advertise support so storage can enter hibernation during platform sleep.
+---
+ NativeUfs.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index f35f6a7..a921ad3 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1420,7 +1420,7 @@ static void hostConfigureAutoHibern8 (void)
+   const uint32_t cap = read32 (gHost.hc, 0x00);
+   const bool supported = (cap & kUfsCapAutoHibern8) != 0U;
+   __atomic_store_n (&gUfsAh8Cap, supported ? 1U : 0U, __ATOMIC_RELEASE);
+-  uint32_t ah8Ms = 0;
++  uint32_t ah8Ms = 50;
+   PE_parse_boot_argn ("native-ufs-ah8", &ah8Ms, sizeof (ah8Ms));
+   if (ah8Ms > kUfsAhitMaxMs) ah8Ms = kUfsAhitMaxMs;
+   if (supported && ah8Ms > 0U) {
