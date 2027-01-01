@@ -1,9 +1,11 @@
+diff --git a/NativeDpuBackend.h b/NativeDpuBackend.h
+index 2535a2c..18126b5 100644
 --- a/NativeDpuBackend.h
 +++ b/NativeDpuBackend.h
-@@ -29,6 +29,13 @@
+@@ -29,6 +29,13 @@ static constexpr uint32_t kFmtNv12Full  = 0x34323066U; // '420f' 8-bit NV12 full
  static constexpr uint32_t kFmtP010Video = 0x78343230U; // 'x420' 10-bit P010 video range
  static constexpr uint32_t kFmtP010Full  = 0x78663230U; // 'xf20' 10-bit P010 full range
-
+ 
 +// A board built against an older copy of this header omits the optional bit.
 +#define NATIVE_DPU_HAS_CURSOR_POSITION 1
 +#define NATIVE_DPU_HAS_OPAQUE_RGB_BASE 1
@@ -14,7 +16,7 @@
  // Capability bits advertised by a registered DPU backend.
  enum CapBits : uint64_t {
      kCapMultiLayer     = 1ULL << 0,
-@@ -44,6 +51,20 @@
+@@ -44,6 +51,20 @@ enum CapBits : uint64_t {
      kCapDynamicRefresh    = 1ULL << 10,
      kCapVfpDcs            = 1ULL << 11,
      kCapDefaultMultiLayer = 1ULL << 12, // verified multi-layer backend: default dpu-layers to 4 (dpu-layers=1 opts out)
@@ -33,9 +35,9 @@
 +    // coherency for updated linear planes. Does not replace producer fences.
 +    kCapVideoCpuStore = 1ULL << 17,
  };
-
+ 
  // Fence query status codes returned by querySurfaceFences.
-@@ -123,7 +144,7 @@
+@@ -123,7 +144,7 @@ inline bool validateVideo(uint32_t format, const Geometry &g, const VideoPlane (
          if (p.element != sample || p.width < w || p.height < h || (p.row & 15ULL) ||
              (p.offset & 63ULL) || p.row > 65535ULL || w * sample > p.row ||
              p.offset < end || p.offset >= bytes || !p.size || p.size > bytes - p.offset ||
@@ -44,9 +46,9 @@
              return false;
          end = p.offset + p.size;
      }
-@@ -191,12 +212,31 @@
+@@ -191,12 +212,31 @@ struct FetchLayout {
      }
-
+ 
      bool matches(const FetchLayout &o) const
 +    {
 +        return matchesLayout(o, kMaxLayers);
@@ -77,7 +79,7 @@
                  format[i] != o.format[i] || transfer[i] != o.transfer[i])
                  return false;
              const auto &u = ubwc[i], &v = o.ubwc[i];
-@@ -208,7 +248,7 @@
+@@ -208,7 +248,7 @@ struct FetchLayout {
              if (a.enabled() != b.enabled() ||
                  (a.enabled() && (a.yBase != b.yBase || a.uvBase != b.uvBase ||
                                   a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
@@ -86,35 +88,59 @@
                                   a.fullRange != b.fullRange || a.transfer != b.transfer)))
                  return false;
          }
-@@ -429,4 +469,6 @@
+@@ -429,4 +469,6 @@ void native_dpu_unregister_backend(const NativeDpuBackendOps *ops) __attribute__
  const NativeDpuBackendOps *native_dpu_active_backend(void) __attribute__((weak_import));
  bool native_dpu_scanout_busy(uint64_t surfaceKey) __attribute__((weak_import));
  void native_dpu_scanout_released(void) __attribute__((weak_import));
 +// Board-only hook. A zero sample cannot confirm a frame on either interface.
 +uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops);
  }
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index f131a0e..9bb2d76 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -12,6 +12,9 @@
+@@ -12,6 +12,11 @@
  #include "NativeSnapshotPin.h"
  #include "NativeTimedPresent.h"
  #include "NativeDpuBackend.h"
 +#include "ShengDpu9Motion.h"
 +#include "ShengDpu9Swap.h"
 +#include "ShengDpu9Sched.h"
++#include "ShengDpu9VideoWhy.h"
++#include "ShengDpu9VideoCrop.h"
  #include <IOKit/IOLib.h>
  #include <IOKit/IOLocks.h>
  #include <IOKit/IOMemoryDescriptor.h>
-@@ -169,6 +172,8 @@
+@@ -33,6 +38,9 @@
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/OSKextLib.h>
++#include <libkern/c++/OSMetaClass.h>
++#include <libkern/c++/OSSymbol.h>
++#include <os/cpp_util.h>
+ #endif
+ extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
+ extern "C" IOService *native_legacy_display_allocate(void);
+@@ -169,6 +177,8 @@ extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
  extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
  /* Wave 3 R3-1 (2-stage PLL-aware latchTimer): [0] coarse_sleeps, [1] fine_polls, [2] coarse_overshoots. */
  extern "C" { volatile uint64_t native_legacy_latch_stats[3]; }
 +extern "C" { volatile uint32_t native_legacy_plane_stats[28]; }
 +extern "C" { volatile uint64_t native_legacy_video_store[8]; }
-
+ 
  static inline uint16_t obs5Crc12(uint64_t top36) {
      uint16_t crc = 0;
-@@ -462,7 +467,7 @@
+@@ -342,6 +352,9 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
+ extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
+ extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
+ extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__((weak_import));
++extern "C" int sheng_dpu9_set_matrix(uint32_t loc,const void *mat) __attribute__((weak_import));
++extern "C" int sheng_dpu9_get_matrix(uint32_t loc,void *mat) __attribute__((weak_import));
++extern "C" int sheng_dpu9_set_swap_matrix(const void *mat,uint32_t func,uint32_t flags) __attribute__((weak_import));
+ // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
+ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+ extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+@@ -462,7 +475,7 @@ static inline uint8_t nativeReadSurfaceTransfer(OSObject *surface,uint32_t forma
  static bool nativeReadSurfaceVideo(OSObject *surface,uint32_t format,const native_dpu::Geometry &geom,native_dpu::VideoInfo &video) {
      if(!nativeYuvPlaneBindingsPresent() || !surface || native_legacy_surface_planes(surface)!=2u)return false;
      IOMemoryDescriptor *mem=native_legacy_surface_descriptor(surface);
@@ -123,7 +149,63 @@
      const uint64_t bytes=native_legacy_surface_allocation(surface);
      if(bytes>mem->getLength() || mem->getLength()>(64ull<<20))return false;
      native_dpu::VideoPlane planes[2]={};
-@@ -850,6 +855,7 @@
+@@ -566,8 +579,33 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
+ // copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
+ static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
+ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
++// The built-in panel's identity (Xiaomi Pad 6S Pro 12.4 on sheng). SkyLight's built-in display path fixes the vendor to 0x610
++// (DisplayVendorID-610) and decodes ProductAttributes.ProductID only when it is 'A' followed by little-endian ASCII decimal
++// digits: the decoded number (0x8550, DisplayProductID-8550) selects the override. "XMI" is the EDID vendor code 0x61a9.
++static constexpr uint32_t kDisplayLegacyManufacturerID=0x61a9;
++static constexpr uint64_t kDisplayProductIDASCII=0x383231343341ull; // 'A' + "34128"
++static constexpr const char *kDisplayManufacturerID="XMI";
++static constexpr const char *kDisplayProductName="Color LCD";
++struct DisplayTimingMode { uint32_t hz,hfp,hsync,hbp,vfp,vsync,vbp; };
++// The panel's modes follow Linux nt36532e: 60/120 Hz share htotal 3536, 90/50/48/30 Hz use the
++// wider horizontal front porch (htotal 4038) and its frame-rate-control group, and 144 Hz uses
++// the shorter porch (htotal 3286). 120 Hz stays first as the preferred mode.
++static constexpr DisplayTimingMode kDisplayTimingModes[]={
++    {120,392,4,92,26,2,138},
++    {60,392,4,92,2224,2,138},
++    {144,142,4,92,26,2,138},
++    {90,894,4,92,26,2,138},
++    {50,894,4,92,1784,2,138},
++    {48,894,4,92,1949,2,138},
++    {30,894,4,92,4422,2,138},
++};
++static constexpr unsigned kDisplayTimingCount=sizeof(kDisplayTimingModes)/sizeof(kDisplayTimingModes[0]);
+ #endif
+ static const NativeDpuBackendOps *gDpuBackendOps=nullptr;
++static volatile uint64_t gDisplayModeSwitchTime=0;
++extern "C" uint64_t native_legacy_display_mode_switch_time(void) {
++    return __atomic_load_n(&gDisplayModeSwitchTime,__ATOMIC_ACQUIRE);
++}
+ extern "C" volatile uint64_t native_legacy_relbuf_notified=0;
+ extern "C" volatile uint64_t native_legacy_latchup_broken=0;
+ extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
+@@ -702,6 +740,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     IOMemoryMap *bootMapping=nullptr;
+     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
+     bool primary=false;
++    IOService *displayChild=nullptr;
++    uint32_t panelRefreshHz=0;
++    uint32_t panelTimingID=kDisplayTimingID;
+     bool logicalPM=false;
+     bool transferred=false;
+     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
+@@ -821,6 +862,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
+     unsigned vsyncHz=0;
+     bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
++    unsigned selectedRefreshHz() const {
++        const uint32_t hz=__atomic_load_n(&panelRefreshHz,__ATOMIC_ACQUIRE);
++        return hz?hz:native_legacy_refresh_hz();
++    }
++    uint32_t selectedTimingID() const {return __atomic_load_n(&panelTimingID,__ATOMIC_ACQUIRE);}
+     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+@@ -850,6 +896,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          native_dpu::VideoInfo video;
          native_dpu::UbwcInfo ubwc;
      };
@@ -131,7 +213,7 @@
      struct ValidatedPlan {
          const OriginalLegacySwapRequest *request;
          uint64_t validatedAtUs;
-@@ -862,6 +868,10 @@
+@@ -862,6 +909,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          bool bgUpdated;
          bool blank;
          bool valid;
@@ -142,7 +224,7 @@
      };
      struct LayerCurState {
          bool active;
-@@ -873,10 +883,35 @@
+@@ -873,10 +924,35 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          native_dpu::UbwcInfo ubwc;
      };
      struct MultiLayerState {
@@ -179,7 +261,7 @@
          bool yuvEnabled;
          bool ubwcEnabled;
          bool fp16Enabled;
-@@ -907,6 +942,33 @@
+@@ -907,6 +983,33 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          const OriginalLegacySwapRequest *activeRequest;
          ValidatedPlan plans[kPlanSlots];
          uint64_t nextPlanSeq;
@@ -213,7 +295,7 @@
          IOSimpleLock *planLock;
      };
      MultiLayerState *ml;       // no initializer: zero-allocated by IOKit
-@@ -956,6 +1018,13 @@
+@@ -956,6 +1059,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          mlUnlock(st);
          return anchor;
      }
@@ -227,7 +309,7 @@
      bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
          return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest ||
                       (ml && r==ml->activeRequest) || isConfirmedDeferred(r) || r==pendingSwapRequest());
-@@ -963,8 +1032,9 @@
+@@ -963,8 +1073,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      bool mlIsValidated(const OriginalLegacySwapRequest *request) const {
          if(!ml || !request)return false;
          const IOInterruptState st=mlLock();
@@ -238,7 +320,7 @@
              if(ml->plans[i].valid && ml->plans[i].request==request){found=true;break;}
          }
          mlUnlock(st);
-@@ -973,26 +1043,29 @@
+@@ -973,26 +1084,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      void mlRemoveValidated(const OriginalLegacySwapRequest *request) {
          if(!ml || !request)return;
          const IOInterruptState st=mlLock();
@@ -272,7 +354,7 @@
              if(ml->plans[i].valid && ml->plans[i].request==request){mt=ml->plans[i].validatedAtMach;break;}
          }
          mlUnlock(st);
-@@ -1001,8 +1074,9 @@
+@@ -1001,8 +1115,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      uint64_t mlSinceValidated(const OriginalLegacySwapRequest *request) const {
          if(!ml || !request)return 0;
          const IOInterruptState st=mlLock();
@@ -283,7 +365,7 @@
              if(ml->plans[i].valid && ml->plans[i].request==request){at=ml->plans[i].validatedAtUs;break;}
          }
          mlUnlock(st);
-@@ -1011,8 +1085,9 @@
+@@ -1011,8 +1126,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      uint64_t mlTraceId(const OriginalLegacySwapRequest *request) {
          if(!ml || !request)return 0;
          const IOInterruptState st=mlLock();
@@ -294,7 +376,7 @@
              if(ml->plans[i].valid && ml->plans[i].request==request) {
                  if(!ml->plans[i].traceReqId)ml->plans[i].traceReqId=++traceNextRequest;
                  id=ml->plans[i].traceReqId;
-@@ -1039,28 +1114,47 @@
+@@ -1039,28 +1155,47 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                                bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
          if(!ml || !request)return;
          const uint64_t us=nowUs(),mt=mach_absolute_time();
@@ -349,7 +431,7 @@
          ValidatedPlan stored=plan;
          stored.request=request;
          stored.validatedAtUs=us;
-@@ -1069,15 +1163,43 @@
+@@ -1069,15 +1204,43 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          const bool updateVal=(!updateValOnlyIfEmpty || !anyValid);
          stored.seq=updateVal?++ml->nextPlanSeq:0u;
          stored.valid=true;
@@ -396,7 +478,7 @@
              if(ml->plans[i].valid && ml->plans[i].request==request) {
                  *out=ml->plans[i];
                  found=true;
-@@ -1090,20 +1212,75 @@
+@@ -1090,20 +1253,75 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      void mlSyncValidatedStateLocked() {
          for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
          ml->valBackground=ml->curBackground;
@@ -476,7 +558,7 @@
              lastSeq=bestSeq;
          }
      }
-@@ -1127,11 +1304,17 @@
+@@ -1127,11 +1345,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          if(!ml)return;
          const uint64_t now=nowUs();
          const IOInterruptState st=mlLock();
@@ -496,7 +578,7 @@
              ml->plans[i]={};
              pruned=true;
          }
-@@ -1152,15 +1335,21 @@
+@@ -1152,15 +1376,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      }
      void resetMultiLayerOnCancel() {
          if(!ml)return;
@@ -520,7 +602,7 @@
          ml->pendingActiveCount=0u;
          ml->activeRequest=nullptr;
      }
-@@ -1171,9 +1360,12 @@
+@@ -1171,9 +1401,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
              if(k==ml->shownSlots[l] || k==ml->pendingSlots[l] || k==ml->stagedSlots[l])return true;
          }
@@ -534,7 +616,7 @@
      IOMemoryMap *mdpMap=nullptr;
      volatile uint32_t *mdp=nullptr;
      uint64_t *directPages=nullptr;
-@@ -1421,49 +1613,11 @@
+@@ -1421,49 +1654,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          return false;
  #endif
      }
@@ -586,7 +668,7 @@
          }
          IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
          mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-@@ -1477,7 +1631,7 @@
+@@ -1477,7 +1672,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              if(addedLatch)loop->removeEventSource(latchTimer);
              if(addedFence)loop->removeEventSource(fenceTimer);
              OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
@@ -595,7 +677,15 @@
          }
          mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-@@ -1494,10 +1648,7 @@
+@@ -1487,17 +1682,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const bool startReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff &&
+                                   (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready());
+             uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+-            if(startReady && ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
++            if(startReady && ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:selectedRefreshHz())) {
+                 backendActive=true;
+             }
+         }
          // Multi-layer gating: requires active backend with kCapMultiLayer and effective dpu-layers > 1.
          // Backends without kCapDefaultMultiLayer (e.g. UniXNU-sheng v1) default to 1 layer when dpu-layers is unset;
          // verified backends with kCapDefaultMultiLayer default to 4 layers (dpu-layers=1 remains a boot-arg kill-switch).
@@ -607,7 +697,7 @@
          const bool wantMulti=backendActive && ops && (ops->capabilities & native_dpu::kCapMultiLayer) && dpuLayers>1u;
          const uint32_t pagesCap=wantMulti?native_dpu::kMaxSlotPages:8192u;
          directPages=static_cast<uint64_t *>(IOMallocData(size_t(pagesCap)*sizeof(uint64_t)));
-@@ -1508,7 +1659,7 @@
+@@ -1508,7 +1700,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              loop->removeEventSource(fenceTimer);
              OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
              mdp=nullptr;
@@ -616,7 +706,7 @@
          }
          directPagesCap=pagesCap;
          if(wantMulti) {
-@@ -1516,9 +1667,12 @@
+@@ -1516,9 +1708,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              IOSimpleLock *lock=state?IOSimpleLockAlloc():nullptr;
              if(state && lock) {
                  state->maxLayers=dpuLayers;
@@ -631,7 +721,7 @@
                  state->fp16Enabled=((ops->capabilities & native_dpu::kCapFp16Rgha)!=0);
                  state->tenBitEnabled=((ops->capabilities & native_dpu::kCap10BitL10r)!=0);
                  state->planLock=lock;
-@@ -1532,10 +1686,10 @@
+@@ -1532,10 +1727,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              } else {
                  if(lock)IOSimpleLockFree(lock);
                  if(state)IOFree(state,sizeof(MultiLayerState));
@@ -644,7 +734,7 @@
          }
          unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
          gopSurfaceFence=(sfMode!=0);
-@@ -1636,9 +1790,21 @@
+@@ -1636,9 +1831,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          auto endAction=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
              auto *d=static_cast<NativeLegacyDisplay *>(owner);
              const auto rel=d->snapshotPin.end();
@@ -667,7 +757,7 @@
                  if(!retired)d->removeValidated(req);
                  if(d->stagedRequest) {
                      if(d->stagedReady)d->flipStagedNow();
-@@ -1646,9 +1812,9 @@
+@@ -1646,9 +1853,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                      d->transferred=false;
                      d->timedKickDeferred=false;
                      const auto *head=d->pendingSwapRequest();
@@ -679,7 +769,7 @@
                  d->kickSwapQueue();
              }
              return kIOReturnSuccess;
-@@ -1700,19 +1866,49 @@
+@@ -1700,19 +1907,49 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
      }
      // Multi-layer DPU backend flip: never falls back to linear 2-pipe kVig[2] when count > 1 or non-linear/scaled/sub-rect.
@@ -733,7 +823,7 @@
              ? ops->presentWithBackground(ops->context,layers,count,background,fastFlip,nullptr)
              : (ops->present && ops->present(ops->context,layers,count,fastFlip,nullptr));
          if(!ok) {
-@@ -1722,6 +1918,13 @@
+@@ -1722,6 +1959,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          shownStride=(count>0 && layers[0].active)?layers[0].stride:0u;
          lastBackendLayout=fl;
          hasBackendLayout=anyActive;
@@ -747,7 +837,7 @@
          if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
          return true;
      }
-@@ -1844,6 +2047,7 @@
+@@ -1844,6 +2088,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          const uint64_t midPa=count?directPages[count/2]:0;
          const uint64_t lastPa=count?directPages[count-1]:0;
          slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,ubwc};
@@ -755,7 +845,7 @@
          if(ml && anchorPa && !(anchorPa&0xfff))mlSetSlotAnchor(unsigned(pick),surface,memory,anchorPa);
          if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),anchorPa);
          native_legacy_direct[1]=native_legacy_direct[1]+1;
-@@ -1894,7 +2098,7 @@
+@@ -1894,7 +2139,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                  const DirectSlot &ds=pool[s];
                  keys[keyCount++]={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,
                      ds.pages?ds.pages:(ds.memory?uint32_t((ds.memory->getLength()+4095)/4096):0u),
@@ -764,7 +854,7 @@
              }
              if(keyCount==0u){*outE1={};fenceFor=nullptr;return true;}
              uint32_t bStatus=0;
-@@ -1939,12 +2143,11 @@
+@@ -1939,12 +2184,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                  }
                  combinedSfi.flags|=sfi.flags;
              }
@@ -778,7 +868,7 @@
                  submitted=combinedSfi.global_submitted;retired=combinedSfi.global_retired;
                  detail[0]=combinedSfi.ring_done[0];detail[1]=combinedSfi.ring_done[1];detail[2]=combinedSfi.detail_state;
              } else if(!allKnown && combinedSfi.detail_state==1 && fenceCaptured && gopSurfaceFence && e1HaveSurf &&
-@@ -1996,7 +2199,13 @@
+@@ -1996,7 +2240,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          bool surfDone=globalDone;
          if(useE1Query && known && e1HaveSurf) {
              if(combinedSfi.recovery_epoch!=e1SurfEpoch) {
@@ -793,7 +883,7 @@
                  surfDone=globalDone;
              } else if(e1Flags&1u) {
                  surfDone=globalDone;
-@@ -2257,6 +2466,20 @@
+@@ -2257,6 +2507,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          }
          if(!latchRequest && !stagedRequest && !snapshotPin.hasDeferredRetire()) {
              if(ml && fenceFor && pendingSwapRequest()!=fenceFor) {
@@ -814,7 +904,7 @@
                  mlReleaseReservations();
                  fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
              }
-@@ -2365,7 +2588,7 @@
+@@ -2365,7 +2629,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          wakePollArmed=false;
          wakePollAttempts=0;
          latchSuspended=false;
@@ -823,7 +913,7 @@
          if(!latchTimer)return;
          if(!gopVsyncPll) {
              latchCoarseWake=false;
-@@ -2405,6 +2628,11 @@
+@@ -2405,6 +2669,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              wakePollTick();
              return;
          }
@@ -835,7 +925,7 @@
          if(!latchRequest)return;
          if(!displayHardwareReady()) {
              latchSuspended=true;
-@@ -2413,16 +2641,28 @@
+@@ -2413,16 +2682,28 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          }
          if(latchSuspended) {
              latchSuspended=false;
@@ -866,7 +956,7 @@
              const uint32_t fcNow=ops->frameCounter(ops->context);
              if(fcNow && fcNow==ml->pendingStartCounter) {
                  counterPending=true;
-@@ -2435,10 +2675,10 @@
+@@ -2435,10 +2716,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          // second time after returning true (which would zero armedKeys into shownKeys and fire
          // scanoutReleased() prematurely while the frame is still being scanned out).
          bool pending=counterPending;
@@ -879,7 +969,7 @@
              } else if(!counterPending) {
                  pending=(flush&0x3)!=0;
              }
-@@ -2450,11 +2690,7 @@
+@@ -2450,11 +2731,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              // slots pinned until hardware confirms the flip clears or cancellation marks them unconfirmed.
              periodEst.spanCount=0;
              lastConfirmedLatchAbs=0;
@@ -892,7 +982,7 @@
              if(latchTimer)latchTimer->setTimeoutUS(1000);
              return;
          }
-@@ -2465,7 +2701,7 @@
+@@ -2465,7 +2742,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              ++latchCoarseOvershoots;
              __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
          }
@@ -901,7 +991,7 @@
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
          if(!pending) {
              if(!late && vsyncInterval) {
-@@ -2580,8 +2816,32 @@
+@@ -2580,8 +2857,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              ml->reservedSlotMask=0u;
              ml->pendingHasCounter=false;
              ml->pendingActiveCount=0u;
@@ -934,7 +1024,7 @@
              pendingSlot=-1;
          } else {
              shownSlot=pendingSlot;pendingSlot=-1;
-@@ -2595,7 +2855,12 @@
+@@ -2595,7 +2896,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
              if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
          }
@@ -948,7 +1038,16 @@
              // Preserve confirmed requests displaced by a priority swap so delayed retirement
              // still runs once they return to the family head (M7).
              if(retirementEnabled(true))saveConfirmedDeferred(request,confirmedTime);
-@@ -3352,6 +3617,7 @@
+@@ -2735,7 +3041,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+     }
+     void startVsync() {
+-        unsigned hz=native_legacy_refresh_hz();
++        unsigned hz=selectedRefreshHz();
+         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+         IOWorkLoop *loop=getWorkLoop();
+         if(!loop)return;
+@@ -3352,6 +3658,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      }
      void notifyStandbyIfStillBlanked(const OriginalLegacySwapRequest *completedBlank) {
          if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(completedBlank))) {
@@ -956,7 +1055,42 @@
              standbyRequested=true;
              displayAwakeConfirmed=false;
              notifyStandbyLocked(true);
-@@ -3752,6 +4018,7 @@
+@@ -3450,11 +3757,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     // latched display-sleep swap can still retire without being stalled by the 5 s SwapWait
+     // timeout. Standby modes that actually gate the display report false from the board hook;
+     // outside system sleep the logical standby flags still gate MMIO as before.
++    bool acceptHardwareAwakeNow() {
++        if(systemSleepingNow() || panelPowerOff)return false;
++        if(!isBlankIntentAuthorized())return false;
++        if(!&sheng_display_standby_mmio_ready || !sheng_display_standby_mmio_ready())return false;
++        StandbySpinGuard guard(gBlankIntentLock);
++        if(!ownsBlankIntentLocked())return false;
++        gPhysicalStandbyOff=false;
++        gStandbyEntryPending=false;
++        gBlankIntentStandbyOff=false;
++        __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
++        displayAwakeConfirmed=true;
++        standbyRequested=false;
++        return true;
++    }
+     bool displayHardwareReady() {
+         if(!isBlankIntentAuthorized())return false;
+         if(&sheng_display_standby_mmio_ready) {
+             if(!sheng_display_standby_mmio_ready())return false;
+             if(systemSleepingNow())return true;
++            if(acceptHardwareAwakeNow())return true;
+             StandbySpinGuard guard(gBlankIntentLock);
+             if(gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff)return false;
+             return true;
+@@ -3471,6 +3793,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+            &sheng_display_standby_mmio_ready && sheng_display_standby_mmio_ready()) {
+             return WakeStatus::Ready;
+         }
++        if(acceptHardwareAwakeNow())return WakeStatus::Ready;
+         if(!&sheng_display_standby_wait_awake) {
+             if(panelPowerOff || systemSleepingNow())return WakeStatus::Failed;
+             if(&sheng_display_standby_mmio_ready && !&sheng_display_standby_notify) {
+@@ -3752,6 +4075,7 @@ public:
              StandbySpinGuard lguard(lifecycleLock);
              __atomic_store_n(&lifecycleState,kLifeStopped,__ATOMIC_RELEASE);
          }
@@ -964,7 +1098,7 @@
          IOMobileFramebufferLegacy::free();
      }
      static void asyncStopFinalizeEntry(thread_call_param_t p0,thread_call_param_t) {
-@@ -3908,6 +4175,9 @@
+@@ -3908,6 +4232,9 @@ public:
                      d->ml->valLayerState[l]={};
                  }
                  d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
@@ -974,7 +1108,7 @@
                  d->mlUnlock(st);
              } else if(detached) {
                  for(unsigned k=0;k<kDirectSlots;++k) {
-@@ -4046,70 +4316,6 @@
+@@ -4046,70 +4373,6 @@ public:
          }
          return true;
      }
@@ -1045,7 +1179,7 @@
      IOReturn setProperties(OSObject *properties) override {
          if(OSDictionary *dict=OSDynamicCast(OSDictionary,properties)) {
              if(OSNumber *lvl=OSDynamicCast(OSNumber,dict->getObject("IOMFBBrightnessLevel"))) {
-@@ -4218,6 +4424,7 @@
+@@ -4218,6 +4481,7 @@ public:
          }
          ensurePmCalloutsAllocated();
          if(ordinal==0) {
@@ -1053,7 +1187,157 @@
              panelPowerOff=true;standbyRequested=true;displayAwakeConfirmed=false;
              IOLock *lock=standbyNotifyLock();
              if(lock)IOLockLock(lock);
-@@ -4498,18 +4705,49 @@
+@@ -4319,61 +4583,67 @@ public:
+                         __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
+                         blanked=false;
+                     }
+-                    if(!blanked) {
+-                        __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+-                        gBlankIntentStandbyOff=false;
+-                        gStandbyEntryPending=false;
+-                        __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+-                        notifyEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+-                        wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+-                        StandbySpinGuard lguard(lifecycleLock);
+-                        if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
+-                        if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
+-                            promotePmAcksLocked(pmWakePendingAcks);
+-                    } else {
+-                        notifyEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+-                    }
++                    if(!blanked) __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
++                    // A display power-on cancels a pending standby/gating intent even when the compositor
++                    // still holds a blank frame; the panel stays dark through gPanelBlanked/panel_off until
++                    // a frame arrives, but the pending swap must be able to pass waitDisplayAwake().
++                    gBlankIntentStandbyOff=false;
++                    gStandbyEntryPending=false;
++                    __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
++                    notifyEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
++                    wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
++                    StandbySpinGuard lguard(lifecycleLock);
++                    if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
++                    if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
++                        promotePmAcksLocked(pmWakePendingAcks);
+                 }
+             }
+-            if(isOwner && !blanked) {
++            if(isOwner) {
+                 standbyRequested=false;
+                 notifyWakeLocked();
+-                if(&sheng_display_standby_mmio_ready &&
+-                   (!&sheng_display_standby_wait_awake || !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE))) {
+-                    (void)displayMmioReady();
+-                } else if(!systemSleepingNow()) {
+-                    if(&sheng_display_standby_wait_awake) {
+-                        if(allowSyncOffGate && outDeferSyncWake) {
+-                            StandbySpinGuard lguard(lifecycleLock);
+-                            if(!pmTransitionClosing) {
+-                                __atomic_add_fetch(&pmWakeWaiters,1u,__ATOMIC_SEQ_CST);
+-                                countedWakeWaiter=true;
+-                                needOffGateWake=true;
++                if(acceptHardwareAwakeNow()) {
++                    // Hardware is already reachable: clear any stale logical standby state so the
++                    // first frame after wake passes waitDisplayAwake/displayHardwareReady at once.
++                } else if(!blanked) {
++                    if(&sheng_display_standby_mmio_ready &&
++                       (!&sheng_display_standby_wait_awake || !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE))) {
++                        (void)displayMmioReady();
++                    } else if(!systemSleepingNow()) {
++                        if(&sheng_display_standby_wait_awake) {
++                            if(allowSyncOffGate && outDeferSyncWake) {
++                                StandbySpinGuard lguard(lifecycleLock);
++                                if(!pmTransitionClosing) {
++                                    __atomic_add_fetch(&pmWakeWaiters,1u,__ATOMIC_SEQ_CST);
++                                    countedWakeWaiter=true;
++                                    needOffGateWake=true;
++                                } else {
++                                    displayAwakeConfirmed=false;
++                                }
++                            } else if(!outAsyncPmAck && canDispatchPmCallbacks()) {
++                                runDirectOffGateWake=true;
+                             } else {
++                                needOffGateWake=true;
+                                 displayAwakeConfirmed=false;
++                                StandbySpinGuard lguard(lifecycleLock);
++                                const bool admitted=admitPmWakeWorkerLifeLocked(wakeGen,notifyEpoch,&enterWakeCall);
++                                if(admitted && outAsyncPmAck) {
++                                    if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
++                                        promotePmAcksLocked(pmWakePendingAcks);
++                                    pmWakeAckEpoch=notifyEpoch;
++                                    ++pmWakePendingAcks;
++                                    asyncWakeAck=true;
++                                }
+                             }
+-                        } else if(!outAsyncPmAck && canDispatchPmCallbacks()) {
+-                            runDirectOffGateWake=true;
+                         } else {
+-                            needOffGateWake=true;
+-                            displayAwakeConfirmed=false;
+-                            StandbySpinGuard lguard(lifecycleLock);
+-                            const bool admitted=admitPmWakeWorkerLifeLocked(wakeGen,notifyEpoch,&enterWakeCall);
+-                            if(admitted && outAsyncPmAck) {
+-                                if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
+-                                    promotePmAcksLocked(pmWakePendingAcks);
+-                                pmWakeAckEpoch=notifyEpoch;
+-                                ++pmWakePendingAcks;
+-                                asyncWakeAck=true;
++                            bool physClosed=false;
++                            {
++                                StandbySpinGuard guard(gBlankIntentLock);
++                                physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
+                             }
++                            displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
+                         }
+                     } else {
+-                        bool physClosed=false;
+-                        {
+-                            StandbySpinGuard guard(gBlankIntentLock);
+-                            physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
+-                        }
+-                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
++                        displayAwakeConfirmed=false;
+                     }
+                 } else {
+                     displayAwakeConfirmed=false;
+@@ -4407,7 +4677,12 @@ public:
+                 if(!ownsBlankIntentLocked() || __atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE)!=notifyEpoch)
+                     return;
+             }
+-            if(!blanked && displayMmioReady())resumeAfterWake();
++            if(!blanked) {
++                if(displayMmioReady())resumeAfterWake();
++            } else if(latchRequest || stagedRequest || pendingSwapRequest()) {
++                if(!systemSleepingNow()) resumeAfterWake();
++                else armWakePoll();
++            }
+         }
+     }
+     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
+@@ -4459,9 +4734,9 @@ public:
+         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+-        unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display.
++        unsigned hz=selectedRefreshHz();
++        if(primary && hz && hz<=240)native_legacy_set_refresh_properties(this);
+         {
+             unsigned blCtrl=1;PE_parse_boot_argn("backlight-control",&blCtrl,sizeof(blCtrl));
+             if(blCtrl!=0)setProperty("NativeSandboxGrantProcess","backboardd,WindowServer,corebrightnessd");
+@@ -4483,8 +4758,8 @@ public:
+     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+-        unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
++        unsigned hz=selectedRefreshHz();
++        if(!hz || hz>240)return true;
+         unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+@@ -4498,18 +4773,49 @@ public:
      // previous frame until the user touched it again). A retirement inside a kick only asks the running kick to loop.
      bool kicking=false,rekick=false;
      void kickSwapQueue() override {
@@ -1104,7 +1388,7 @@
          if(!ml || !request)return false;
          if(latchRequest){stat(5);return true;}
          ValidatedPlan plan={};
-@@ -4521,8 +4759,66 @@
+@@ -4521,8 +4827,66 @@ public:
                  return true;
              }
          }
@@ -1172,7 +1456,7 @@
          plan.activeMask=0u;
          for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
              if(!plan.layers[l].updated) {
-@@ -4572,11 +4868,15 @@
+@@ -4572,11 +4936,15 @@ public:
                          return true;
                      }
                      const bool wasLive=!directBoot;
@@ -1189,7 +1473,7 @@
                      shownSlot=-1;
                      {
                          const IOInterruptState st=mlLock();
-@@ -4594,6 +4894,15 @@
+@@ -4594,6 +4962,15 @@ public:
                          ml->pendingHasCounter=false;
                          ml->pendingActiveCount=0u;
                          ml->activeRequest=nullptr;
@@ -1205,7 +1489,7 @@
                          mlSyncValidatedStateLocked();
                          mlUnlock(st);
                      }
-@@ -4618,6 +4927,7 @@
+@@ -4618,6 +4995,7 @@ public:
                  if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
                  return true;
              }
@@ -1213,7 +1497,7 @@
              const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
              if(directBoot) {
                  hasBackendLayout=false;
-@@ -4633,13 +4943,53 @@
+@@ -4633,13 +5011,53 @@ public:
                  const uint32_t fc=ops->frameCounter(ops->context);
                  if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
              }
@@ -1269,7 +1553,7 @@
                  for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->nextLayerState[l]={};}
                  ml->nextBackground=plan.background;
                  ml->pendingActiveCount=0u;
-@@ -4650,7 +5000,7 @@
+@@ -4650,7 +5068,7 @@ public:
                  stat(9);note(4,-1,request);noteFlipDelay(request);
                  shadowValid=false;
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -1278,7 +1562,7 @@
  #endif
                  latchRequest=request;transferred=true;
                  latchStart=mach_absolute_time();armLatchTimer(true);
-@@ -4661,6 +5011,22 @@
+@@ -4661,6 +5079,22 @@ public:
              if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
                  (void)armVblankFor(vblankOwnerId,false);
              }
@@ -1301,7 +1585,7 @@
              transferred=true;finishTransfer(request,true,mach_absolute_time());
              mlSyncValidatedState();
              return true;
-@@ -4697,7 +5063,7 @@
+@@ -4697,7 +5131,7 @@ public:
                  ld.video=cur.video;
                  ld.mrEligible=!cur.video.enabled() && !cur.ubwc.active && !cur.geom.scaled() &&
                                cur.format!=native_dpu::kFmtRgba16f && cur.transfer==0u;
@@ -1310,7 +1594,7 @@
                  ++activeCount;
                  continue;
              }
-@@ -4729,11 +5095,16 @@
+@@ -4729,11 +5163,16 @@ public:
              ld.stride=useUbwc?ds.ubwc.pixelPitch:plan.layers[l].stride;
              ld.mrEligible=!isVid && !ld.ubwc.active && !g.scaled() &&
                            ld.format!=native_dpu::kFmtRgba16f && ld.transfer==0u;
@@ -1328,7 +1612,7 @@
              // Matches caihong padReserveScanout (v382/v404): publish preparing scanout keys BEFORE
              // querying GPU fences so any concurrent producer sees scanoutBusy() without a race window.
              uint32_t resMask=0u;
-@@ -4753,10 +5124,108 @@
+@@ -4753,10 +5192,108 @@ public:
              if(nativeDpuBackendHasV2(ops) && ops->reserveScanout) {
                  ops->reserveScanout(ops->context,prepCount?prepKeys:nullptr,prepCount);
              }
@@ -1437,7 +1721,7 @@
              // Confirm hardware is awake BEFORE unblanking, arming VBlank, or reading frameCounter/MMIO.
              const WakeStatus ws=waitDisplayAwake();
              if(ws!=WakeStatus::Ready) {
-@@ -4764,6 +5233,7 @@
+@@ -4764,6 +5301,7 @@ public:
                  if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
                  return true;
              }
@@ -1445,7 +1729,7 @@
              if(directBoot) {
                  hasBackendLayout=false;
                  if(ops && ops->blank)(void)ops->blank(ops->context,false);
-@@ -4781,25 +5251,123 @@
+@@ -4781,25 +5319,123 @@ public:
                  const uint32_t fc=ops->frameCounter(ops->context);
                  if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
              }
@@ -1581,7 +1865,7 @@
                  pendingSlot=slots[0];
                  const void *scanPage=(slots[0]>=0 && ml->slots[slots[0]].memory)?static_cast<const void *>(ml->slots[slots[0]].memory):static_cast<const void *>(&scanBlank);
                  noteScanTaken(request,scanPage);
-@@ -4811,7 +5379,7 @@
+@@ -4811,7 +5447,7 @@ public:
                  // Commit in-flight ownership into family current_swap at submit time (matching caihong
                  // PadDpuScanout.inc:3044) so macOS TAILQ_INSERT_HEAD cursor swaps can never slip ahead
                  // of latchRequest and strand it as an unretired st=1 zombie in the pending queue.
@@ -1590,7 +1874,7 @@
  #endif
                  latchRequest=request;transferred=true;
                  latchStart=mach_absolute_time();armLatchTimer(true);
-@@ -4823,6 +5391,23 @@
+@@ -4823,6 +5459,23 @@ public:
                  (void)armVblankFor(vblankOwnerId,false);
              }
          }
@@ -1614,7 +1898,7 @@
          mlReleaseReservations();
          if(fenceFor==request) {
              disarmFenceWatch();
-@@ -4854,14 +5439,36 @@
+@@ -4854,14 +5507,36 @@ public:
                  tryStageNext();
                  return;
              }
@@ -1652,7 +1936,7 @@
                  saveConfirmedDeferred(request,deferredConfirmedTime);
              } else {
                  kickSwapQueue();
-@@ -4879,7 +5486,11 @@
+@@ -4879,7 +5554,11 @@ public:
              }
          }
          if(presentNotDue(request))return;
@@ -1664,7 +1948,7 @@
          if(gpuBypassNext){gpuBypassNext=false;gpuBypass=true;}
          // This bounded first-frame transfer preserves the original queue's
          // resource ownership. Separately gated retirement follows the copy;
-@@ -5201,6 +5812,8 @@
+@@ -5201,6 +5880,8 @@ public:
          } else if(!activateOnlyPendingSwap(request)) {
              return false;
          }
@@ -1673,7 +1957,7 @@
          scanReturnRetired(request);
          stat(11);note(6,-1,request);
          removeValidated(request);
-@@ -5220,7 +5833,15 @@
+@@ -5220,7 +5901,15 @@ public:
  #else
          pendingSwapTime=confirmedTime;
  #endif
@@ -1690,7 +1974,7 @@
          pendingSwapTime=0;
          pendingSwapAbsTime=0;
          if(ml && validatedCount()>8u)mlPruneStaleValidated();
-@@ -5272,9 +5893,9 @@
+@@ -5272,9 +5961,9 @@ public:
          for(auto &cd:confirmedDeferred)cd={};
          scanReturn.reset();
          snapshotPin.cancelPendingWork();
@@ -1701,7 +1985,7 @@
          for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
          cancelGpuSwap();
          gpuBypass=false;gpuBypassNext=false;
-@@ -5317,9 +5938,9 @@
+@@ -5317,9 +6006,9 @@ public:
          for(auto &cd:confirmedDeferred)cd={};
          scanReturn.reset();
          snapshotPin.cancelPendingWork();
@@ -1712,7 +1996,7 @@
          for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
          cancelGpuSwap();
          gpuBypass=false;gpuBypassNext=false;
-@@ -5367,7 +5988,8 @@
+@@ -5367,7 +6056,8 @@ public:
          }
          SwapInfo &info=swapInfo[swapInfoWrite];
          info={};info.swapID=swapID;
@@ -1722,7 +2006,7 @@
          else memcpy(&info.words[0],self+kLegacySwapInfoTime,8);
          native_legacy_c2_stats[3]=native_legacy_c2_stats[3]+1;
          if(info.words[0])native_legacy_c2_stats[4]=native_legacy_c2_stats[4]+1;
-@@ -5468,7 +6090,8 @@
+@@ -5468,7 +6158,8 @@ public:
      }
  #endif
      bool mlBuildSwapPlan(const OriginalLegacySwapRequest *request,bool useCurrentState,
@@ -1732,7 +2016,7 @@
          auto bytes=reinterpret_cast<const unsigned char *>(request);
          auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
          firstSurface=nullptr;reason=1;bool accepted=false;
-@@ -5482,6 +6105,8 @@
+@@ -5482,6 +6173,8 @@ public:
              const uint32_t updated=word(kRequestMasks);
              const uint32_t completed=word(kRequestMasks+4);
              const uint32_t background=word(kRequestMasks+8);
@@ -1741,7 +2025,7 @@
              if(native_legacy_multi_layer_state(updated,completed,background)) {
                  reason=3;
                  bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
-@@ -5530,6 +6155,8 @@
+@@ -5530,6 +6223,8 @@ public:
                          }
                          if(!firstSurface)firstSurface=surf;
                          if(!surf->metaCast("IOSurface")){reason=2;layersOk=false;break;}
@@ -1750,7 +2034,7 @@
                          // Disassembly-proven IOMFBSwapIORequest per-layer fields (identical offsets on iOS 27 & macOS 26):
                          // +0x268+l*4: rotation[l] (0=normal, 1..7=rot/flip); DPU9 has no rotator and advertises IOMFBDisableFlip.
                          // +0x214+l*4: uiEdgeMode[l] (0=unset, 1=kern_SwapSetLayer default, >1=non-default UI edge blend mode).
-@@ -5538,6 +6165,7 @@
+@@ -5538,6 +6233,7 @@ public:
                          // Note: +0x229+l is SwapSetLayer flags&0x200, unconditionally set by QuartzCore on layers 0 & 2 (do NOT reject).
                          if(word(0x268u+l*4u)!=0u || word(0x214u+l*4u)>1u ||
                             (word(0x258u+l*4u)&0x7fffffffu)!=0u || (bytes[0x22du+l*9u+8u]&1u)!=0u) {
@@ -1758,7 +2042,7 @@
                              reason=3;layersOk=false;break;
                          }
                          uint32_t srect[4]={},drect[4]={};
-@@ -5547,12 +6175,14 @@
+@@ -5547,12 +6243,14 @@ public:
                             !native_legacy_rect_in_bounds(drect,width,height) ||
                             drect[2]>srect[2]*4u || srect[2]>drect[2]*4u ||
                             drect[3]>srect[3]*4u || srect[3]>drect[3]*4u) {
@@ -1775,15 +2059,20 @@
                          const uint64_t stride=nativeSurfaceStride(surf),alloc=native_legacy_surface_allocation(surf);
                          if(!native_legacy_rect_in_bounds(srect,surfW,surfH) || !memory || !memory->metaCast("IOMemoryDescriptor")) {
                              reason=4;layersOk=false;
-@@ -5562,6 +6192,7 @@
+@@ -5560,8 +6258,12 @@ public:
+                             break;
+                         }
                          if(native_dpu::isVideoFormat(format)) {
++                            const native_dpu::Geometry asked=geom;
++                            if(sheng_video_crop::trim(geom) && obs)obs->trimmed=true;
                              native_dpu::VideoInfo vid={};
                              if(!ml->yuvEnabled || !nativeReadSurfaceVideo(surf,format,geom,vid)) {
 +                                if(obs)obs->detail=ml->yuvEnabled?17u:16u;
++                                if(obs && ml->yuvEnabled)PlaneObservation::explain(surf,format,geom,asked);
                                  reason=4;layersOk=false;
                                  if(recordRejects) {
                                      countFormat(3);native_legacy_formats[4]=format;
-@@ -5680,7 +6311,7 @@
+@@ -5680,7 +6382,7 @@ public:
                                  routeOk=ops->canScanout(ops->context,dry,native_dpu::kMaxLayers);
                              }
                              if(routeOk){reason=0;accepted=true;}
@@ -1792,7 +2081,7 @@
                          }
                      }
                  }
-@@ -5753,7 +6384,9 @@
+@@ -5753,7 +6455,9 @@ public:
      bool validateSwapMultiLayer(const OriginalLegacySwapRequest *request) {
          OSObject *firstSurface=nullptr;unsigned reason=1;
          ValidatedPlan plan={};
@@ -1803,7 +2092,7 @@
          if(accepted) {
              const bool hasBlankIntent=(reason==5 || reason==0);
              const bool wantBlank=(reason==5 && (plan.background & 0x00ffffffu)==0u);
-@@ -5761,6 +6394,7 @@
+@@ -5761,6 +6465,7 @@ public:
                  accepted=false;
                  reason=1;
                  removeValidated(request);
@@ -1811,7 +2100,7 @@
              } else {
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
                  handOffConsole();
-@@ -5770,7 +6404,9 @@
+@@ -5770,7 +6475,9 @@ public:
              }
          } else {
              removeValidated(request);
@@ -1821,3 +2110,272 @@
          native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
          return accepted;
      }
+@@ -5940,38 +6647,50 @@ public:
+     static bool putPoint(OSDictionary *d,const char *key,uint32_t x,uint32_t y) {
+         OSDictionary *v=point(x,y);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
+     }
+-    // The display as macOS reads it: one timing element and one color element, the display attributes, the transport and the
+-    // source and scaling limits, as the virtual-machine display (AppleParavirtDisplay) publishes them for its single mode.
+-    // What is measured: the active size is the GOP mode this backend scans out, the refresh rate is the rate of its own refresh
+-    // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
+-    // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
+-    // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
++    // The display as macOS reads it: one color element, seven timing elements (120 Hz preferred), the display identity,
++    // the transport and the source and scaling limits. The timings are the panel's own modes; their active size is the GOP mode
++    // this backend scans out. The color element is 8-bit RGB SDR with sRGB chromaticities.
+     bool publishDisplayAttributes(uint32_t width,uint32_t height) {
+-        unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=120;
+-        uint8_t timingData[80]={};
+-        uint32_t hTotal=width+160,vTotal=height+23;
+-        auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
+-        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
+-        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
+-        word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+-        OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
++        const unsigned preferredIndex=0,preferredHz=kDisplayTimingModes[preferredIndex].hz;
++        __atomic_store_n(&panelRefreshHz,preferredHz,__ATOMIC_RELEASE);
++        __atomic_store_n(&panelTimingID,uint32_t(kDisplayTimingID+preferredIndex),__ATOMIC_RELEASE);
+         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
+         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
+         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
+-        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
+-        bool done=false;
++        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*allTimings=OSArray::withCapacity(kDisplayTimingCount),*timingColors=OSArray::withCapacity(1);
++        bool done=false,timingsOk=false;
+         do {
+-            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
+-               !colors || !timings || !timingColors)break;
+-            auto ident=[](OSObject *element,uint64_t id){
+-                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
++            if(!color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
++               !colors || !timings || !allTimings || !timingColors)break;
++            auto ident=[](OSObject *element,uint64_t id,uint32_t score){
++                auto base=reinterpret_cast<uint8_t *>(element);
+                 memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
+             };
+-            ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+-            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
+-            native_legacy_ioav_timing_colors(timing,timingColors);
+-            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
+-               !putString(product,"ProductName","UniXNU Display"))break;
++            ident(color,kDisplayColorID,uint32_t(kDisplayColorID));
++            if(!colors->setObject(color) || !timingColors->setObject(color))break;
++            timingsOk=true;
++            for(unsigned i=0;i<kDisplayTimingCount;++i) {
++                const DisplayTimingMode &m=kDisplayTimingModes[i];
++                const uint32_t hTotal=width+m.hfp+m.hsync+m.hbp,vTotal=height+m.vfp+m.vsync+m.vbp;
++                uint8_t timingData[80]={};
++                auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
++                word(4,hTotal);word(8,width);word(12,m.hsync);word(16,m.hbp);word(20,m.hfp);word(28,1);
++                word(36,vTotal);word(40,height);word(44,m.vsync);word(48,m.vbp);word(52,m.vfp);word(56,m.hz<<16);
++                word(68,(uint32_t)((uint64_t)hTotal*vTotal*m.hz));
++                OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
++                if(!timing){timingsOk=false;break;}
++                ident(timing,kDisplayTimingID+i,1000+kDisplayTimingCount-i);
++                native_legacy_ioav_timing_colors(timing,timingColors);
++                if(!allTimings->setObject(timing) || (i==preferredIndex && !timings->setObject(timing))){OSSafeReleaseNULL(timing);timingsOk=false;break;}
++                OSSafeReleaseNULL(timing);
++            }
++            if(!timingsOk)break;
++            if(!putString(product,"ManufacturerID",kDisplayManufacturerID) ||
++               !putNumber(product,"LegacyManufacturerID",kDisplayLegacyManufacturerID) ||
++               !putNumber(product,"ProductID",kDisplayProductIDASCII,64) ||
++               !putNumber(product,"SerialNumber",(uint64_t(width)<<16)|height) ||
++               !putString(product,"ProductName",kDisplayProductName) ||
++               !putNumber(product,"WeekOfManufacture",1) || !putNumber(product,"YearOfManufacture",2024))break;
+             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
+                !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
+             if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
+@@ -5996,7 +6715,7 @@ public:
+             // Without these, SLSSetDisplayRotation switches the display to an unsupported rotated mode,
+             // swap validation rejects the new dimensions and the panel falls back to the boot framebuffer.
+             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
+-                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&
++                 setProperty("TimingElements",allTimings) && setProperty("PreferredTimingElements",timings) &&
+                  setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&
+                  setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&
+                  setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&
+@@ -6004,7 +6723,7 @@ public:
+         } while(false);
+         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
+         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
+-        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
++        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(allTimings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);
+         return done;
+     }
+     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
+@@ -6037,9 +6756,11 @@ public:
+         uint8_t edid[256]={};
+         static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
+         memcpy(edid,header,8);
+-        edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes' ManufacturerID
+-        edid[10]=0x01;                         // product 1
+-        edid[17]=2026-1990;edid[18]=1;edid[19]=4;   // EDID 1.4
++        edid[8]=0x61;edid[9]=0xa9;            // manufacturer "XMI", as the display attributes' LegacyManufacturerID
++        edid[10]=0x50;edid[11]=0x85;          // product 0x8550, DisplayProductID-8550
++        const uint32_t serial=(uint32_t(width)<<16)|height;
++        memcpy(edid+12,&serial,4);
++        edid[16]=1;edid[17]=2024-1990;edid[18]=1;edid[19]=4;   // week 1, 2024, EDID 1.4
+         edid[20]=0xa0;                         // digital, 8 bits per color
+         uint32_t pitch=0;
+         uint32_t widthMm=0,heightMm=0;
+@@ -6061,7 +6782,7 @@ public:
+         d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;
+         d[12]=(uint8_t)widthMm;d[13]=(uint8_t)heightMm;d[14]=(uint8_t)(((widthMm>>8)&0xf)<<4|((heightMm>>8)&0xf));
+         d[17]=0x1a;                            // digital separate sync, h- v+ (CVT reduced blanking)
+-        static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U','\n',' ',' ',' ',' ',' ',' '};
++        static const uint8_t name[18]={0,0,0,0xfc,0,'C','o','l','o','r',' ','L','C','D','\n',' ',' ',' '};
+         memcpy(edid+72,name,18);
+         for(unsigned at=90;at<126;at+=18)edid[at+3]=0x10;   // dummy descriptors
+         edid[126]=1;
+@@ -6092,11 +6813,20 @@ public:
+         else release();
+     }
+     // The IODisplay class is IOGraphicsFamily's, loaded here if nothing has loaded it yet (outside the framebuffer's start).
++    // Wait for the class to appear after the kext load, and keep the attached object: the parent's child list does not own a
++    // reference, so releasing the alloc reference would destroy the display CoreDisplay reads its identity from.
+     static void attachDisplayObject(void *context,wait_result_t) {
+         NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
+-        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+-        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
+-        IOService *display=OSDynamicCast(IOService,object);
++        OSObject *object=nullptr;IOService *display=nullptr;OSReturn loaded=kOSReturnError;
++        for(unsigned attempt=0;attempt<50 && !display;++attempt) {
++            loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
++            if(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError) {
++                object=OSMetaClass::allocClassWithName("IODisplay");
++                display=OSDynamicCast(IOService,object);
++                if(!display)OSSafeReleaseNULL(object);
++            }
++            if(!display)IOSleep(100);
++        }
+         OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+         bool attached=false;
+         if(display && edid && display->init()) {
+@@ -6106,6 +6836,10 @@ public:
+             display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);
+             display->setName("NativeDisplay");
+             attached=display->attach(self);
++            if(attached) {
++                display->retain();
++                self->displayChild=display;
++            }
+         }
+         IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
+         OSSafeReleaseNULL(object);
+@@ -6119,7 +6853,22 @@ public:
+     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
+     uint32_t colorRemapMode=0;
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
++        if(colorID!=kDisplayColorID)return kIOReturnBadArgument;
++        const uint32_t index=timingID-uint32_t(kDisplayTimingID);
++        if(index>=kDisplayTimingCount)return kIOReturnBadArgument;
++        if(timingID!=selectedTimingID())__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
++        const uint32_t hz=kDisplayTimingModes[index].hz;
++        if(hz!=selectedRefreshHz()) {
++            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
++            if(ops && ops->setRefreshRate && !ops->setRefreshRate(ops->context,hz))return kIOReturnUnsupported;
++            __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
++            uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
++            vsyncHz=hz;if(interval)vsyncInterval=interval;
++            __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
++            periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
++            if(vsyncTimer)native_legacy_set_refresh_properties(this);
++        }
++        __atomic_store_n(&panelTimingID,timingID,__ATOMIC_RELEASE);
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+         return kIOReturnSuccess;
+@@ -6128,7 +6877,7 @@ public:
+     IOReturn getDigitalModeBlock(task_t,uint32_t block,uint32_t offset,const uint64_t *,uint32_t parameterCount,uint8_t *output,size_t length) const override {
+         // macOS IOMobileFramebufferGetDigitalOutMode queries the fixed 44-byte block 65.
+         if(block!=65)return kIOReturnUnsupported;
+-        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(kDisplayTimingID)};
++        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),selectedTimingID()};
+         if(offset!=0 || parameterCount!=0 || !output || length!=sizeof(mode))return kIOReturnBadArgument;
+         if(!primary || !bootMapping)return kIOReturnNotReady;
+         memcpy(output,mode,sizeof(mode));
+@@ -6155,13 +6904,81 @@ public:
+     IOReturn setGammaTable(void *) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
+     IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
+     IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
+-    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
++    IOReturn getMatrix(uint32_t loc,void *mat) override {
++        if(!legacyHwColorEnabled())return kIOReturnUnsupported;
++        if(&sheng_dpu9_get_matrix)return sheng_dpu9_get_matrix(loc,mat)==0?kIOReturnSuccess:kIOReturnBadArgument;
++        return kIOReturnSuccess;
++    }
++    IOReturn setMatrix(uint32_t loc,const void *mat) override {
++        if(!legacyHwColorEnabled())return kIOReturnUnsupported;
++        if(&sheng_dpu9_set_matrix)sheng_dpu9_set_matrix(loc,mat);
++        return kIOReturnSuccess;
++    }
++    IOReturn swapSetColorMatrix(void *mat,uint32_t func,uint32_t flags) override {
++        if(!legacyHwColorEnabled())return kIOReturnUnsupported;
++        if(&sheng_dpu9_set_swap_matrix)sheng_dpu9_set_swap_matrix(mat,func,flags);
++        return kIOReturnSuccess;
++    }
+ #endif
+ #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
+     NATIVE_LEGACY_LEAVES(LEAF)
+ #undef LEAF
+ };
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++static const OSMetaClass *gShengDisplayCompatMeta = nullptr;
++// SPDisplaysReporter (macOS 27.3) only enumerates display objects conforming to AppleCLCD, AppleCLCD2 or
++// IOMobileFramebufferShim. This board has none of those kexts loaded, so register one accepted metaclass name
++// above NativeLegacyDisplay; the existing class hierarchy stays intact for IOService and IOMobileFramebufferLegacy casts.
++NativeLegacyDisplay::MetaClass NativeLegacyDisplay::gMetaClass;
++const OSMetaClass * const NativeLegacyDisplay::metaClass = &NativeLegacyDisplay::gMetaClass;
++const OSMetaClass * const NativeLegacyDisplay::superClass = &IOMobileFramebufferLegacy::gMetaClass;
++NativeLegacyDisplay::NativeLegacyDisplay(const OSMetaClass *meta) : IOMobileFramebufferLegacy(meta) {}
++NativeLegacyDisplay::~NativeLegacyDisplay() {OSSafeReleaseNULL(displayChild);}
++const OSMetaClass *NativeLegacyDisplay::getMetaClass() const
++{
++    const OSMetaClass *meta = __atomic_load_n(&gShengDisplayCompatMeta, __ATOMIC_ACQUIRE);
++    return meta ? meta : &gMetaClass;
++}
++OSMetaClassConstructorInit(NativeLegacyDisplay, IOMobileFramebufferLegacy, )
++OSDefineDefaultStructors(NativeLegacyDisplay, IOMobileFramebufferLegacy)
++
++class ShengDisplayShimMeta : public OSMetaClass {
++public:
++    ShengDisplayShimMeta(const char *name, const OSMetaClass *superClass, unsigned int classSize)
++        : OSMetaClass(name, superClass, classSize) {}
++    OSObject *alloc() const override { return nullptr; }
++};
++alignas(ShengDisplayShimMeta) static unsigned char gShengDisplayShimMetaStorage[sizeof(ShengDisplayShimMeta)];
++
++static void sheng_display_compat_meta_init(void)
++{
++    static const char *const names[] = {"IOMobileFramebufferShim", "AppleCLCD2", "AppleCLCD"};
++    const char *chosen = nullptr;
++    for (const char *name : names) {
++        const OSSymbol *symbol = OSSymbol::withCString(name);
++        const OSMetaClass *existing = symbol ? OSMetaClass::getMetaClassWithName(symbol) : nullptr;
++        OSSafeReleaseNULL(symbol);
++        if (!existing) { chosen = name; break; }
++    }
++    if (!chosen) {
++        IOLog("NativeLegacyDisplay: compatible display meta unavailable\n");
++        return;
++    }
++    ShengDisplayShimMeta *meta = ::new (gShengDisplayShimMetaStorage) ShengDisplayShimMeta(
++        chosen, NativeLegacyDisplay::metaClass, NativeLegacyDisplay::metaClass->getClassSize());
++    __atomic_store_n(&gShengDisplayCompatMeta, meta, __ATOMIC_RELEASE);
++    IOLog("NativeLegacyDisplay: compatible display meta %s\n", chosen);
++}
++
++namespace {
++struct ShengDisplayCompatRegistrar {
++    ShengDisplayCompatRegistrar() { sheng_display_compat_meta_init(); }
++};
++}
++static ShengDisplayCompatRegistrar gShengDisplayCompatRegistrar;
++#else
+ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
++#endif
+ extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2) {
+     if(!display || !swapID)return kIOReturnBadArgument;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS

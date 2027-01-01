@@ -5,18 +5,18 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-# Public GopFramebuffer 9c23b508 with the local sheng LCD identity/refresh patches applied.
-# Re-review both sides when changing the pin or the local LCD patches.
+# Public GopFramebuffer 9c23b508 + 融合补丁 (PR #406/#407 + GopFramebuffer #34/#35/#36/#37)
 INPUTS = {
     'NativeDpuBackend.h': 'c21c6e8642d2a8e20922363d818cc26f1e69acc84a5462383347d44b1d0abee8',
-    'NativeLegacyDisplay.cpp': '8855fcdb415112c2df9df863908f6164675c000f7c567f33e7e41e30d1c4545e',
+    'NativeLegacyDisplay.cpp': 'cc5c7439f72b527bc2c69c2be11471dfb9f0b8881352b3b4885e135a39c6d008',
 }
 OUTPUTS = {
     'NativeDpuBackend.h': '5540bbb8b0588b5aaa3c03a9b64dc05fa85a04c98750546ca225ae4cf8d94c9f',
-    'NativeLegacyDisplay.cpp': '625bd186ffa6b26d17a71c69eec803b7ecc0e743d17ccf51e40de247df1b93a8',
+    'NativeLegacyDisplay.cpp': 'faa4c08eeb94ccaa4f197f7a5d9a8894f0b27ac7e036a14f41512d0f556eaccb',
 }
 INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc',
-            'ShengDpu9Swap.h', 'ShengDpu9Swap.inc', 'ShengDpu9Sched.h', 'ShengDpu9Sched.inc')
+            'ShengDpu9Swap.h', 'ShengDpu9Swap.inc', 'ShengDpu9Sched.h', 'ShengDpu9Sched.inc',
+            'ShengDpu9VideoWhy.h', 'ShengDpu9VideoCrop.h')
 
 
 def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
