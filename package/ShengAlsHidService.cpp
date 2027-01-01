@@ -3,6 +3,8 @@
 // Publishes a built-in AppleVendor ALS service (UsagePage 0xFF00 / Usage 0x04, Built-In = true,
 // kUSBContainerID matching the built-in display) so CoreBrightness exposes the native
 // System Settings "Automatically adjust brightness" switch and consumes live hardware lux events.
+// When the front CCT sensor reports a color temperature, events also carry CIE XYZ color
+// components, illuminance and color temperature so native CoreBrightness True Tone can use them.
 #include <IOKit/hid/IOHIDEventService.h>
 #include <IOKit/hid/IOHIDEvent.h>
 #include <IOKit/IOLib.h>
@@ -19,12 +21,20 @@
 #include <string.h>
 #include "ShengAlsHidCore.h"
 
-// [0] stage (0=off, 1=started, <0=err), [1] reports_in, [2] events_dispatched, [3] copy_events,
-// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
+// [0] stage (0=off, 1=started, <0=err), [1] lux reports in, [2] events dispatched, [3] copy_events,
+// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] last_kelvin,
+// [8] cct reports in, [9] colored events dispatched, [10..15] reserved
 extern "C" {
-volatile int32_t native_als_hid_stats[8];
+volatile int32_t native_als_hid_stats[16];
 volatile uint32_t native_als_hid_sleep_suppressed;
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+// Assembly bridge in scripts/build-gop-legacy-display-27.py maps integer bit patterns into
+// the FP argument registers required by the public IOHIDEvent ABI (-mgeneral-regs-only).
+IOHIDEvent *sheng_als_ambient_event_color(uint64_t time_stamp, uint32_t level,
+                                          uint32_t color_space, uint64_t x_bits,
+                                          uint64_t y_bits, uint64_t z_bits, uint32_t options);
+void sheng_als_event_set_double(IOHIDEvent *event, uint32_t field, uint64_t bits,
+                                uint32_t options);
 }
 
 class ShengAlsHidService;
@@ -42,8 +52,12 @@ class ShengAlsHidService : public IOHIDEventService {
 
     ShengAlsHidFilter filter{};
     uint32_t pendingMlux = 0u;
+    uint32_t pendingKelvin = 0u;
+    bool pendingMluxValid = false;
+    bool pendingKelvinValid = false;
+    uint32_t lastMlux = 0u;
     uint32_t lastLux = 0u;
-    bool pendingValid = false;
+    uint32_t lastKelvin = 0u;
     bool hasSample = false;
 
     static uint64_t nowMs() {
@@ -76,37 +90,87 @@ class ShengAlsHidService : public IOHIDEventService {
                __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
     }
 
+    IOHIDEvent *makeEvent(uint64_t timestamp, uint32_t lux, uint32_t mlux, uint32_t kelvin,
+                          bool *colored) {
+        if (colored) *colored = false;
+        uint64_t xyz[3];
+        if (kelvin > 0u && mlux > 0u &&
+            sheng_als_kelvin_mlux_to_xyz_bits(kelvin, mlux, xyz)) {
+            IOHIDEvent *event = sheng_als_ambient_event_color(
+                timestamp, lux, SHENG_ALS_HID_COLOR_SPACE_XYZ,
+                xyz[0], xyz[1], xyz[2], 0u);
+            if (event) {
+                sheng_als_event_set_double(
+                    event, SHENG_ALS_HID_FIELD_AMBIENT_ILLUMINANCE, xyz[1], 0u);
+                sheng_als_event_set_double(
+                    event, SHENG_ALS_HID_FIELD_AMBIENT_COLOR_TEMPERATURE,
+                    sheng_als_kelvin_to_double_bits(kelvin), 0u);
+                if (colored) *colored = true;
+                return event;
+            }
+        }
+        return IOHIDEvent::ambientLightSensorEvent(
+            timestamp, lux, 0u, 0u, 0u, 0u, 0u);
+    }
+
     void flushPending() {
         if (!stateLock) return;
         uint32_t mlux = 0u;
-        bool valid = false;
+        uint32_t kelvin = 0u;
+        bool mlux_valid = false;
+        bool kelvin_valid = false;
         bool suppressed = false;
         IOLockLock(stateLock);
         if (isSystemSleeping()) {
-            suppressed = pendingValid;
-            pendingValid = false;
-        } else if (pendingValid) {
-            mlux = pendingMlux;
-            pendingValid = false;
-            valid = true;
+            suppressed = pendingMluxValid || pendingKelvinValid;
+            pendingMluxValid = false;
+            pendingKelvinValid = false;
+        } else {
+            if (pendingMluxValid) {
+                mlux = pendingMlux;
+                pendingMluxValid = false;
+                mlux_valid = true;
+            }
+            if (pendingKelvinValid) {
+                kelvin = pendingKelvin;
+                pendingKelvinValid = false;
+                kelvin_valid = true;
+            }
         }
         IOLockUnlock(stateLock);
         if (suppressed) {
             __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
             return;
         }
-        if (!valid) return;
+        if (!mlux_valid && !kelvin_valid) return;
 
-        const uint32_t lux = sheng_als_mlux_to_lux(mlux);
         const uint64_t ms = nowMs();
         bool emit = false;
+        bool haveSample = false;
+        uint32_t lux = 0u;
+        uint32_t curMlux = 0u;
+        uint32_t curKelvin = 0u;
         IOLockLock(stateLock);
-        lastLux = lux;
-        hasSample = true;
-        emit = sheng_als_hid_filter_accept(&filter, lux, ms) != 0;
+        if (mlux_valid) {
+            lastMlux = mlux;
+            lastLux = sheng_als_mlux_to_lux(mlux);
+            hasSample = true;
+        }
+        if (kelvin_valid && kelvin > 0u) {
+            lastKelvin = kelvin;
+        }
+        if (hasSample) {
+            lux = lastLux;
+            curMlux = lastMlux;
+            curKelvin = lastKelvin;
+            haveSample = true;
+            emit = sheng_als_hid_filter_accept_color(&filter, lux, curKelvin, ms) != 0;
+        }
         IOLockUnlock(stateLock);
+        if (!haveSample) return;
 
         native_als_hid_stats[5] = static_cast<int32_t>(lux);
+        native_als_hid_stats[7] = static_cast<int32_t>(curKelvin);
         if (!emit) return;
         if (isSystemSleeping()) {
             __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
@@ -114,12 +178,17 @@ class ShengAlsHidService : public IOHIDEventService {
         }
 
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
-        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
-            mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+        setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
+        if (curKelvin > 0u) {
+            setProperty("CurrentCCT", static_cast<unsigned long long>(curKelvin), 32);
+        }
+        bool colored = false;
+        IOHIDEvent *event = makeEvent(mach_absolute_time(), lux, curMlux, curKelvin, &colored);
         if (event) {
             dispatchEvent(event, 0u);
             event->release();
             native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
+            if (colored) native_als_hid_stats[9] = native_als_hid_stats[9] + 1;
         }
     }
 
@@ -153,6 +222,9 @@ public:
         setProperty("Orientation", 1ULL, 32);
         setProperty("Placement", 1ULL, 32);
         setProperty("ALSSensorType", 0ULL, 32);
+        // Color capability: CoreBrightness reads ColorSupport/crgb before consuming XYZ ALS events.
+        setProperty("crgb", 1ULL, 32);
+        setProperty("ColorSupport", 1ULL, 32);
         publishContainerID();
 
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
@@ -229,10 +301,15 @@ public:
         IOLockLock(stateLock);
         const bool ok = hasSample;
         const uint32_t lux = lastLux;
+        const uint32_t mlux = lastMlux;
+        const uint32_t kelvin = lastKelvin;
         IOLockUnlock(stateLock);
         if (!ok) return nullptr;
         native_als_hid_stats[3] = native_als_hid_stats[3] + 1;
-        return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+        bool colored = false;
+        IOHIDEvent *event = makeEvent(mach_absolute_time(), lux, mlux, kelvin, &colored);
+        if (event && colored) native_als_hid_stats[9] = native_als_hid_stats[9] + 1;
+        return event;
     }
 
     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
@@ -252,9 +329,23 @@ public:
         }
         IOLockLock(stateLock);
         pendingMlux = mlux;
-        pendingValid = true;
+        pendingMluxValid = true;
         IOLockUnlock(stateLock);
         native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
+        dispatchTimer->setTimeoutUS(1);
+    }
+
+    void onCctSample(uint32_t kelvin) {
+        if (!stateLock || !dispatchTimer || kelvin == 0u) return;
+        if (isSystemSleeping()) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        IOLockLock(stateLock);
+        pendingKelvin = kelvin;
+        pendingKelvinValid = true;
+        IOLockUnlock(stateLock);
+        native_als_hid_stats[8] = native_als_hid_stats[8] + 1;
         dispatchTimer->setTimeoutUS(1);
     }
 };
@@ -272,4 +363,9 @@ extern "C" int sheng_als_hid_active(void) {
 extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
     ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
     if (svc) svc->onLuxSample(mlux);
+}
+
+extern "C" void sheng_als_hid_report_cct(uint32_t kelvin) {
+    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
+    if (svc) svc->onCctSample(kelvin);
 }
