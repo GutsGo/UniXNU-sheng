@@ -8,7 +8,10 @@
 """
 import math
 import pathlib
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+MI_REF_PNG = REPO_ROOT / "assets" / "hyperos-mi-ref.png"
 
 SRC_DIR = pathlib.Path(
     "/Users/alien/.gemini/antigravity/brain/7534ceab-78d3-4f0e-b3c7-41348f940538/scratch/smooth_dark_preview"
@@ -72,22 +75,53 @@ def draw_round_segment(draw: ImageDraw.ImageDraw, x0, y0, x1, y1, width):
 
 
 def make_hyperos_icon(size: int) -> Image.Image:
+    """从官方原版超椭圆 MI Logo 精准提取超椭圆描边（与 Finder 等线宽）与完整 MI 字标。"""
     S = 1024
-    img = Image.new("L", (S, S), 0)
-    d = ImageDraw.Draw(img)
-    sw = 52
-    pad = 136
-    d.rounded_rectangle((pad, pad, S - pad, S - pad), radius=180, outline=255, width=sw)
-    top_y, bot_y = 390, 635
-    m_x0, m_x1 = 285, 555
-    m_mid = (m_x0 + m_x1) // 2
-    draw_round_segment(d, m_x0, top_y, m_x0, bot_y, sw)
-    draw_round_segment(d, m_x0, top_y, m_x1 - 75, top_y, sw)
-    draw_rounded_line_arc(d, m_x1 - 75, top_y + 75, 75, -90, 0, sw)
-    draw_round_segment(d, m_x1, top_y + 75, m_x1, bot_y, sw)
-    draw_round_segment(d, m_mid, top_y + 92, m_mid, bot_y, sw)
-    draw_round_segment(d, 698, top_y, 698, bot_y, sw)
-    return img.resize((size, size), Image.Resampling.LANCZOS)
+    im_s = Image.open(MI_REF_PNG).convert("RGBA").resize((S, S), Image.Resampling.LANCZOS)
+    _, _, b, a = im_s.split()
+    apx, bpx = a.load(), b.load()
+
+    # 提取橙色区域（alpha > 0 且蓝色通道低）
+    orange = Image.new("L", (S, S), 0)
+    opx = orange.load()
+    for y in range(S):
+        for x in range(S):
+            av = apx[x, y]
+            if av > 0 and bpx[x, y] < 160:
+                opx[x, y] = av
+
+    # 凸超椭圆按行扫描填充完整外轮廓
+    outer_solid = Image.new("L", (S, S), 0)
+    spx = outer_solid.load()
+    for y in range(S):
+        xs = [x for x in range(S) if opx[x, y] > 16]
+        if not xs:
+            continue
+        x0, x1 = xs[0], xs[-1]
+        for x in range(x0, x1 + 1):
+            spx[x, y] = opx[x, y] if (x < x0 + 6 or x > x1 - 6) else 255
+
+    # 实心超椭圆减去橙色区域即得 100% 原版抗锯齿 MI 字标
+    mi_exact = ImageChops.subtract(outer_solid, orange)
+
+    inner = 744
+    pad = (S - inner) // 2
+    outer_pad = Image.new("L", (S, S), 0)
+    outer_pad.paste(outer_solid.resize((inner, inner), Image.Resampling.LANCZOS), (pad, pad))
+
+    # 0.888 内缩比例使外框线宽与 Finder (Apple_ic13) 视觉完全等粗
+    hole = int(round(inner * 0.888))
+    hpad = (S - hole) // 2
+    hole_pad = Image.new("L", (S, S), 0)
+    hole_pad.paste(outer_solid.resize((hole, hole), Image.Resampling.LANCZOS), (hpad, hpad))
+    ring = ImageChops.subtract(outer_pad, hole_pad)
+
+    mi_sz = int(round(inner * 0.90))
+    mpad = (S - mi_sz) // 2
+    mi_pad = Image.new("L", (S, S), 0)
+    mi_pad.paste(mi_exact.resize((mi_sz, mi_sz), Image.Resampling.LANCZOS), (mpad, mpad))
+
+    return ImageChops.lighter(ring, mi_pad).resize((size, size), Image.Resampling.LANCZOS)
 
 
 def make_fastboot_icon(size: int) -> Image.Image:
