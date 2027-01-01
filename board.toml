@@ -388,6 +388,8 @@ ramdisk_max_bytes = 199229440
 "bluetooth_target" = "macos27"
 "wifi_bin_prefix" = "bin"
 "firmware_tools" = ["scripts/stage-video-firmware.py", "scripts/stage-devauth-firmware.py"]
+# Device-specific panel override for the built-in XMI 0x8550 panel, staged into the macOS Data addon.
+"addon_tools" = ["scripts/build-display-override.py"]
 
 ["os_overrides"."macos-27.3-26C5035r"]
 # 移除 Mac17,11 OLED/挖孔屏专属属性：sheng 为无挖孔 LCD 面板，关闭灵动岛遮挡区域与 OLED 烧屏补偿
