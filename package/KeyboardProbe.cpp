@@ -232,7 +232,8 @@ void tlmmIrq(void *) {
 // deadline of the current step passes (then the core cancels, then aborts).
 template <typename Start> int transfer(Start start, uint32_t bytes) {
     Keyboard *kb = gKb;
-    const uint32_t ms = 10 + bytes * 9 * 2 / kb->khz;
+    // 放宽单笔 GENI I2C 超时基准（10ms -> 50ms），避免负载波动或 WN8030 时钟延展触发误超时丢帧。
+    const uint32_t ms = 50 + bytes * 9 * 2 / kb->khz;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(kb->busLock);
     kb->busResult = GeniPending;
     const int started = start(&kb->bus);
@@ -832,7 +833,11 @@ void publishAuth() {
 
 bool handleFrame() {
     Keyboard *kb = gKb;
-    if (!readFrame()) return false;
+    if (!readFrame()) {
+        // 单次 I2C 读失败就可能恰好丢掉 KeyUp 帧，立即释放残留按键，避免等到连续失败 3 次才恢复。
+        releaseStuckKeys();
+        return false;
+    }
     bump(6);
     Wn8030Frame f;
     const int kind = wn8030_parse(kb->frame, &f);

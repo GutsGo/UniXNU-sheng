@@ -23,6 +23,8 @@
 // [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
 extern "C" {
 volatile int32_t native_als_hid_stats[8];
+volatile uint32_t native_als_hid_sleep_suppressed;
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 }
 
 class ShengAlsHidService;
@@ -69,17 +71,30 @@ class ShengAlsHidService : public IOHIDEventService {
         if (self) self->flushPending();
     }
 
+    static bool isSystemSleeping() {
+        return (&sheng_system_sleeping != nullptr) &&
+               __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+    }
+
     void flushPending() {
         if (!stateLock) return;
         uint32_t mlux = 0u;
         bool valid = false;
+        bool suppressed = false;
         IOLockLock(stateLock);
-        if (pendingValid) {
+        if (isSystemSleeping()) {
+            suppressed = pendingValid;
+            pendingValid = false;
+        } else if (pendingValid) {
             mlux = pendingMlux;
             pendingValid = false;
             valid = true;
         }
         IOLockUnlock(stateLock);
+        if (suppressed) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
         if (!valid) return;
 
         const uint32_t lux = sheng_als_mlux_to_lux(mlux);
@@ -93,6 +108,10 @@ class ShengAlsHidService : public IOHIDEventService {
 
         native_als_hid_stats[5] = static_cast<int32_t>(lux);
         if (!emit) return;
+        if (isSystemSleeping()) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
 
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
         IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
@@ -227,6 +246,10 @@ public:
 
     void onLuxSample(uint32_t mlux) {
         if (!stateLock || !dispatchTimer) return;
+        if (isSystemSleeping()) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
         IOLockLock(stateLock);
         pendingMlux = mlux;
         pendingValid = true;

@@ -153,7 +153,7 @@ struct Video {
     struct qcom_iris_mmu mmu;
     TablePages tables;
     QcomIrisBuffer uc;
-    bool voted, ready, initSignalled;
+    bool voted, mm1Active, ready, initSignalled;
     IOSimpleLock *irqLock;
     unsigned irqDepth;
     volatile uint32_t irqPending;
@@ -233,6 +233,7 @@ bool vote()
         ok = mxcOk && mmcxOk && mm1Ok;
     }
     v.voted = ok;
+    v.mm1Active = ok;
     return ok;
 }
 
@@ -240,6 +241,10 @@ bool vote()
 int powerOnController(void *)
 {
     if (!vote()) return -EIO;
+    if (!v.mm1Active && qcom_pmgr_bcm_vote) {
+        if (qcom_pmgr_bcm_vote("MM1", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1u, 1) != 0) return -EIO;
+        v.mm1Active = true;
+    }
     if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) || !sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {
         native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);
         return -EIO;
@@ -258,7 +263,16 @@ void powerOffHardware(void *)
     (void)sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, false);
     sm8550_video_cc_hardware_off(&v.ccIo, &v.cc);
 }
-void powerOffController(void *) {sm8550_video_cc_controller_off(&v.ccIo, &v.cc);}
+void powerOffController(void *)
+{
+    sm8550_video_cc_controller_off(&v.ccIo, &v.cc);
+    // VPU 空闲下电后通过 QcomPMGR 撤回 MM1 活跃票（保留 mxc/mmcx），降低亮屏非视频及睡眠前残留总线功耗。
+    if (v.mm1Active && qcom_pmgr_bcm_vote) {
+        if (qcom_pmgr_bcm_vote("MM1", 1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 0u, 1) == 0) {
+            v.mm1Active = false;
+        }
+    }
+}
 
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sheng_fw_read(context, offset, to, length);}
 // iris_load_fw_to_memory (qcom_mdt_load: metadata, memory setup, segments) and iris_fw_load (authentication, content protection)
