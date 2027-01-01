@@ -3481,10 +3481,10 @@ index 30cbb96..027f4e6 100644
      return;
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UiSmoothDark.c b/package/UniXNUPkg/Library/UniXNULib/UiSmoothDark.c
 new file mode 100644
-index 0000000..2a3aabb
+index 0000000..84d46f4
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/UiSmoothDark.c
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,688 @@
 +/** @file
 +  OpenCore Smooth-Dark 风格图形引导菜单渲染器（基于 UEFI GOP）。
 +
@@ -3510,7 +3510,6 @@ index 0000000..2a3aabb
 +STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mSdError      = SD_PIXEL (0xF8, 0x71, 0x71);
 +
 +// 缓存当前布局几何参数与最大倒计时秒数，供卡片重绘与进度条更新复用
-+STATIC UINTN  mSdEntryCount;
 +STATIC UINTN  mSdCardW;
 +STATIC UINTN  mSdCardH;
 +STATIC UINTN  mSdGap;
@@ -4011,7 +4010,6 @@ index 0000000..2a3aabb
 +  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mSdBg);
 +
 +  Count         = MAX ((UINTN)1, Config->EntryCount);
-+  mSdEntryCount = Count;
 +  mSdTimeoutSec = (Config->Timeout > 0) ? (UINTN)Config->Timeout : 0;
 +
 +  // 根据屏幕宽度自适应卡片尺寸与间距（3048x2032 下 280px 卡片 + 64px 间距完美居中）
