@@ -2174,6 +2174,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
     st->refreshHz = refreshModeForHz(hz) ? hz : kShengDefaultHz;
+    __atomic_store_n(&native_dpu9_refresh_diag[7], st->refreshHz, __ATOMIC_RELEASE);
     st->started = true;
     st->hasLayout = false;
     if (st->stopNeedsDetach) {
@@ -3192,6 +3193,12 @@ static uint32_t dpu9GetRefreshRate(void *ctx) {
     const uint32_t hz = st->refreshHz;
     hwUnlock();
     return hz;
+}
+
+// 供 ShengDisplayStandby 在息屏/深睡唤醒时无锁读取当前生效刷新率，以恢复面板 FRC 寄存器。
+extern "C" uint32_t sheng_dpu9_current_refresh_hz(void) {
+    const uint32_t hz = __atomic_load_n(&native_dpu9_refresh_diag[7], __ATOMIC_ACQUIRE);
+    return hz ? hz : kShengDefaultHz;
 }
 
 static bool dpu9ScheduleVfpDcs(void *ctx, const uint8_t *packet, uint32_t length, uint32_t flags) {

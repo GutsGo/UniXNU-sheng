@@ -31,6 +31,7 @@ int sheng_panel_power_needs_init(void);
 int sheng_panel_power_off(void);
 int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
 extern volatile uint32_t sheng_system_sleeping;                    // ShengSleep.cpp (same board archive)
+uint32_t sheng_dpu9_current_refresh_hz(void) __attribute__((weak_import));
 // External DP display active flag consumed by ArmCpu, CpuFreqProbe, ThermalProbe, and GpuPowerProbe
 // for clamshell guards; updated by ShengExternalDisplay on plug/unplug (linked on both macOS and iPadOS).
 volatile uint32_t native_external_display_active = 0u;
@@ -487,6 +488,56 @@ bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint
     return false;
 }
 
+// 根据当前刷新率映射 NT36532E 面板 FRC 寄存器（0xB2/0xB3），供切频与息屏唤醒恢复共用。
+void panelFrcRegsForHz(uint32_t hz, uint8_t &b2, uint8_t &b3) {
+    if (hz == 60u || hz == 120u) {
+        b2 = 0x91u;
+        b3 = 0x40u;
+    } else if (hz == 30u || hz == 48u || hz == 50u || hz == 90u) {
+        b2 = 0x00u;
+        b3 = 0x80u;
+    } else {
+        b2 = 0x00u;
+        b3 = 0x00u;
+    }
+}
+
+bool panelFrcIsDefaultGroup(uint32_t hz) {
+    return hz == 0u || hz == 60u || hz == 120u;
+}
+
+// 在 LP 命令模式（SLEEP_OUT 之前）同步 NT36532E 面板 FRC 寄存器，防止冷启或睡眠唤醒回落至 120 Hz 组。
+bool sendPanelFrcLp(StandbyState *st, uint32_t hz) {
+    uint8_t b2 = 0x91u, b3 = 0x40u;
+    panelFrcRegsForHz(hz, b2, b3);
+    const uint8_t cmds[4][2] = {{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, b2}, {0xb3u, b3}};
+    uint8_t packet[8];
+    for (unsigned i = 0u; i < 4u; ++i) {
+        const size_t bytes = sheng_dsi_pack_packet(
+            0u, sheng_dsi_data_type(2u), cmds[i], 2u, 1, packet, sizeof packet);
+        if (!bytes || !sendDualDsiPacket(st, packet, static_cast<uint32_t>(bytes), false, cmds[i][0])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 在视频模式 VFP 内补发 NT36532E 面板 FRC 寄存器（0xFF=0x10, 0xB2, 0xB3）。
+bool sendPanelFrcVideo(StandbyState *st, uint32_t hz) {
+    uint8_t b2 = 0x91u, b3 = 0x40u;
+    panelFrcRegsForHz(hz, b2, b3);
+    const uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xb2u, b2}, {0xb3u, b3}};
+    uint8_t packets[64];
+    size_t used = 0u;
+    for (unsigned i = 0u; i < 3u; ++i) {
+        const size_t n = sheng_dsi_pack_packet(0u, SHENG_MIPI_DSI_DCS_LONG_WRITE, cmds[i], 2u,
+                                               i + 1u == 3u, packets + used, sizeof packets - used);
+        if (!n) return false;
+        used += n;
+    }
+    return sendDualDsiVideoDcsLongBatch(st, packets, static_cast<uint32_t>(used));
+}
+
 // One 4-byte MIPI DCS short write (0 params).
 bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
     const uint32_t word = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 0, 0u, 1);
@@ -811,6 +862,15 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
         }
     }
 
+    // 2c. 非 60/120 Hz 刷新率组在冷启或 SLEEP_IN 唤醒后，面板内部 FRC（0xB2/0xB3）会回落至 120 Hz 默认组，
+    //     而 DPU/DSI 时序寄存器仍保持在当前刷新率（如 90/144 Hz）。在 SLEEP_OUT 前通过 LP 模式先同步面板 FRC。
+    const uint32_t curHz = (&sheng_dpu9_current_refresh_hz != nullptr) ? sheng_dpu9_current_refresh_hz() : 120u;
+    if (!panelInitFailed && !panelFrcIsDefaultGroup(curHz)) {
+        if (!sendPanelFrcLp(st, curHz)) {
+            IOLog("sheng disp standby: LP panel FRC restore failed (hz=%u)\n", curHz);
+        }
+    }
+
     // 3. Send Dual-DSI LP DCS 0x11 (SLEEP_OUT) -> 120 ms -> 0x29 (DISPLAY_ON) -> 20 ms only when panel is initialized.
     if (!panelInitFailed) {
         if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, false)) {
@@ -860,6 +920,11 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
         st->audit.last_err = -22;
         ok = false;
         IOLog("sheng disp standby: INTF restart frame count stalled (fc=%u)\n", fcBefore);
+    } else if (!panelInitFailed && !panelFrcIsDefaultGroup(curHz)) {
+        // 5b. 视频流恢复后在 VFP 补发一次 FRC 寄存器兜底，确保热唤醒 SLEEP_OUT 后也与 DPU/DSI 时序一致。
+        if (!sendPanelFrcVideo(st, curHz)) {
+            IOLog("sheng disp standby: post-wake video FRC restore failed (hz=%u)\n", curHz);
+        }
     }
 
     vblankResume(st);
@@ -1057,14 +1122,8 @@ extern "C" int sheng_display_standby_panel_frc_pre(uint32_t oldHz, uint32_t newH
 // 60/120 use 0x91/0x40, 30/48/50/90 use 0x00/0x80, 144 uses 0x00/0x00.
 extern "C" int sheng_display_standby_panel_frc_post(uint32_t hz) {
     uint8_t b2 = 0x00u, b3 = 0x00u;
-    if (hz == 60u || hz == 120u) {
-        b2 = 0x91u;
-        b3 = 0x40u;
-    } else if (hz == 30u || hz == 48u || hz == 50u || hz == 90u) {
-        b2 = 0x00u;
-        b3 = 0x80u;
-    }
-    uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xb2u, b2}, {0xb3u, b3}};
+    panelFrcRegsForHz(hz, b2, b3);
+    const uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xb2u, b2}, {0xb3u, b3}};
     return panelFrcSendSequence(cmds, 3u);
 }
 

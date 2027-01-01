@@ -125,7 +125,7 @@
 | **#409** *(已撤回)* | 发布 `AppleSmartBatteryPack` 与电芯组数据供 `powerd` 读取 | `0fb0fca` → 已撤回 | **勿合入（除非上游已有可写持久 `IODTNVRAM`）**，否则触发 `0xe00002ca` 报错并导致系统报告误报「建议维修」 |
 | **#371** | 为 ADT `sgx` 节点标记 `device_type` 以修复显示扫描 | `58f6533` | 配合 `GopFramebuffer#34` |
 | **#296** | XNU `open_nocancel` 补丁（`patches/xnu-12377/sheng-launchd-removable-view.patch`），SIP 开启下真正持久化禁用 `launchd` 任务 | `b761c9c` | 上游合入后核对 `patches/xnu-12377/series` 无重复条目；验证 `_open_nocancel` 调用 `_sheng_launchd_open_view` |
-| **#372** | DPU9 动态刷新率（`30/48/50/60/90/120/144 Hz`）+ 900 nits 背光标称映射 + 模式切换防亮度跳变 | `3cefba6` | **高危冲突文件**：`board.toml`（保 `MenuBarAgent`）、`AppleARMBacklight.cpp`（保 22ms 唤醒）、`ShengDpu9Backend.cpp`（保 PCC 与 `refresh_diag`）；注：上游未更新 `check-backlight-curve-host.py` 旧 500 nits 断言 |
+| **#372** | DPU9 动态刷新率（`30/48/50/60/90/120/144 Hz`）+ 900 nits 背光标称映射 + 模式切换防亮度跳变 | `3cefba6` | **高危冲突文件**：`board.toml`（保 `MenuBarAgent`）、`AppleARMBacklight.cpp`（保 22ms 唤醒）、`ShengDpu9Backend.cpp`（保 PCC、`refresh_diag` 与 `sheng_dpu9_current_refresh_hz`）、`ShengDisplayStandby.cpp`（**必保非 60/120Hz 唤醒 FRC 恢复**，否则 90/144Hz 自动息屏唤醒后稳定出现 12 条等距紫白横纹花屏）；注：上游未更新 `check-backlight-curve-host.py` 旧 500 nits 断言 |
 | **#377** | True Tone 彩色 ALS/CCT 事件 + DPU9 PCC 硬件色彩矩阵 | `332375a` | **高危冲突文件**：`ShengAls.c`（保 `sheng_als_sleep_quiesce`）、`ShengAlsHidService.cpp`（保 `onCctSample` 睡眠门控）、`ShengDpu9Backend.cpp`；注：上游未更新 `check-dpu9-planar-host.py` 的 `getMatrix`/`setMatrix` 断言 |
 | **#406** | DPU9 防光标饿死调度器 + `kern.unixnu_swap_diag` | `4a3c774` | 核对 `ShengDpu9Backend.cpp` 保留 `applyPendingPcc()` 与 22ms 唤醒测试 |
 | **#407** | 奇数裁剪视频硬件平面 + `[planes why]` | `2ca873a` | 配合融合后的 `package/display/GopFramebuffer.patch` |
@@ -202,6 +202,6 @@
      - `_qcom_pmgr_init` (`S`)、`_armcpu_psci_osi_control` (`S`)、`_qcom_dwc3_repeater_suspend` (`S`)
      - `_sheng_als_sleep_quiesce` (`S`)、`_native_als_hid_sleep_suppressed` (`S`)
      - `_sheng_dpu9_set_matrix` (`S`)、`_sheng_als_ambient_event_color` (`S`)
-     - `_native_dpu9_refresh_diag` (`S`)、`_native_dpu9_color_diag` (`S`)、`_sheng_dpu9_present_checked` (`S`)
+     - `_native_dpu9_refresh_diag` (`S`)、`_sheng_dpu9_current_refresh_hz` (`S`)、`_native_dpu9_color_diag` (`S`)、`_sheng_dpu9_present_checked` (`S`)
    - **关键字符串**：`disp-standby=3`、`virtual-smc=1`、`unixnu_launchd_lists`、`unixnu_swap_diag`、`[planes why]`、`MenuBarAgent,583d94`、`sgx\0`；**无** `oled-panel` / `has-dynamic-island` / `AppleSmartBatteryPack`（在无持久 NVRAM 前）。
 6. **真机验证顺序**：永远先 `fastboot boot boot-16gb.img` 验证亮屏、Touch ID、视频播放、键盘与休眠唤醒，确认无回归后再 `fastboot flash boot_a`。
