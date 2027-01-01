@@ -27,7 +27,8 @@
 
 | 分支 / Commit | 状态 | 镜像位置 | 说明 |
 | --- | --- | --- | --- |
-| `feat/v112-smooth-dark-boot` @ `8e2641e` | **当前已永久刷入 `boot_a`** | `/Volumes/POWERDISK/unixnu_work/release_8e2641e/` | SHA-256 `f3f8fe68...8b6da8`；在 `f22a765` 基础上新增 OpenCore Smooth-Dark 两行分层引导界面（`macOS` + 官方超椭圆 `HyperOS` 主行大卡片，`Init Data` 高危暗红警示 + `Fastboot` 一键重启 + `Restart` + `Power Off` 次行小胶囊）与 `ShengUfs` 双系统 `unixnu` 分区优先支持 |
+| `feat/v112-smooth-dark-boot` @ `d4adaf8` | **当前已永久刷入 `boot_a`** | `/Volumes/POWERDISK/unixnu_work/release_d4adaf8/` | SHA-256 `ac4e27e7...4cf957`；在 `8e2641e`（Smooth-Dark 引导 + 4 层 DPU + 30–144Hz + True Tone + 深睡栈）基础上修复 30/48/50/90/144 Hz 息屏与深睡唤醒后 NT36532E 面板 FRC (`0xB2/0xB3`) 失步导致的 12 条等距紫白横纹花屏（LP + VFP 双保险恢复） |
+| `feat/v112-smooth-dark-boot` @ `8e2641e` | 上一版 Smooth-Dark 归档 | `/Volumes/POWERDISK/unixnu_work/release_8e2641e/` | SHA-256 `f3f8fe68...8b6da8`；在 `f22a765` 基础上新增 OpenCore Smooth-Dark 两行分层引导界面（`macOS` + 官方超椭圆 `HyperOS` 主行大卡片，`Init Data` 高危暗红警示 + `Fastboot` 一键重启 + `Restart` + `Power Off` 次行小胶囊）与 `ShengUfs` 双系统 `unixnu` 分区优先支持 |
 | `feat/v112-pro-display-pack` @ `f22a765` | 上一版 4 层 DPU 稳定归档 | `/Volumes/POWERDISK/unixnu_work/release_f22a765/` | SHA-256 `4124a709...7bf22`；合入 `#296/#371/#372/#377/#406/#407` + `GopFramebuffer#34~#37`，撤回 `#409` |
 | `feat/v112-deep-sleep-stack` @ `17d36a1` | 上一版单层稳定归档（可随时回滚） | `/Volumes/POWERDISK/unixnu_work/release_17d36a1/` | 过夜实测 12h 息屏合盖仅掉电 9%（~0.28W），单层 DPU 稳定模式，含全套防卡键/深睡/Touch ID/vSMC |
 
