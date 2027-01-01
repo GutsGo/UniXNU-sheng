@@ -1,0 +1,81 @@
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..b6b8ed1 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -105,8 +105,11 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
+-  bool found = false;
++  static const char wantedDual[] = "unixnu";
++  static const char wantedSingle[] = "userdata";
++  bool foundDual = false, foundSingle = false;
++  uint64_t dualFirst = 0, dualLast = 0;
++  uint64_t singleFirst = 0, singleLast = 0;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -122,24 +125,52 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         return false;
+       }
+     }
+-    bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
+-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+-        match = false;
++    bool matchDual = true;
++    for (unsigned c = 0; c < sizeof (wantedDual); c++) {
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedDual[c]) || entry[57 + 2 * c] != 0) {
++        matchDual = false;
+         break;
+       }
+     }
+-    if (match) {
+-      if (found) {
++    if (matchDual) {
++      if (foundDual) {
++        *why = "duplicate unixnu partition";
++        return false;
++      }
++      dualFirst = entryFirst;
++      dualLast = entryLast;
++      foundDual = true;
++      continue;
++    }
++    bool matchSingle = true;
++    for (unsigned c = 0; c < sizeof (wantedSingle); c++) {
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedSingle[c]) || entry[57 + 2 * c] != 0) {
++        matchSingle = false;
++        break;
++      }
++    }
++    if (matchSingle) {
++      if (foundSingle) {
+         *why = "duplicate userdata partition";
+         return false;
+       }
+-      layout->userdataFirst = le64 (entry + 32);
+-      layout->userdataLast = le64 (entry + 40);
+-      found = true;
++      singleFirst = entryFirst;
++      singleLast = entryLast;
++      foundSingle = true;
+     }
+   }
+-  if (!found || layout->userdataLast < layout->userdataFirst) {
++  // 双系统模式下优先挂载独立 unixnu 分区，单系统模式下自动回退 userdata
++  if (foundDual) {
++    layout->userdataFirst = dualFirst;
++    layout->userdataLast = dualLast;
++  } else if (foundSingle) {
++    layout->userdataFirst = singleFirst;
++    layout->userdataLast = singleLast;
++  } else {
++    *why = "no userdata partition";
++    return false;
++  }
++  if (layout->userdataLast < layout->userdataFirst) {
+     *why = "no userdata partition";
+     return false;
+   }

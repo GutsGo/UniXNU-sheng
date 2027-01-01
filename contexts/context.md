@@ -148,6 +148,8 @@
 | `patches/ath12k-wifi-perf.patch` | `drivers/Ath12kWifi` | 本地自研 (5GHz 扫描/RX 优化) | **长期保留**；子模块升级若冲突需基于新上下文重制 |
 | `patches/dwc3-pr9-repeater-sleep.patch` | `drivers/QcomDwc3` | `QcomDwc3#9` (USB Repeater 休眠撤票，已对齐 `61dec8a`) | 当 `drivers/QcomDwc3` 子模块已合入 `#9` 时删除 |
 | `patches/ufs-pr32-ah8-default.patch` | `drivers/ShengUfs` | `ShengUfs#32` (默认 AH8 50ms) | 当 `drivers/ShengUfs` 子模块已合入 `#32` 时删除 |
+| `patches/ufs-dual-boot-unixnu.patch` | `drivers/ShengUfs` | 本地自研 (双系统优先挂载 `unixnu` 分区，无则回退 `userdata`) | **长期保留**，直至上游原生支持 `unixnu` 分区自动发现 |
+| `patches/unixnu-smooth-dark-theme.patch` | `UniXNU` (`UniXNUPkg` + `payload.py`) | 本地自研 (OpenCore Smooth-Dark 引导界面 + Fastboot/HyperOS 入口) | **长期保留**；上游升级 `UniXNUPkg` 或 `payload.py` 时需重刷补丁上下文 |
 
 ---
 

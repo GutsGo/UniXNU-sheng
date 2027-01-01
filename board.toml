@@ -299,7 +299,11 @@ ramdisk_max_bytes = 199229440
 "SoftwareAES" = "build-gop-legacy-display-27.py"
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"]
-"timeout" = 1
+"title" = "macOS"
+"timeout" = 3
+"boot_menu_theme" = "smooth-dark"
+"hyperos_entry" = true
+"fastboot_entry" = true
 # The macOS kernel collection, Data seed, and GPU addon (NativeMetal direct Adreno 740 Metal plugin, zlib-compressed).
 # iPadOS 17 and 26 images boot on this device with 208 MiB.
 "size_mib" = 256
@@ -339,7 +343,7 @@ ramdisk_max_bytes = 199229440
 ]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."install"]
-"title" = "Initialize macOS Data and boot"
+"title" = "Install"
 "confirm" = "Erase macOS Data and initialize it from this installation seed?"
 "confirm_titles" = ["Initialize Data and boot"]
 "confirm_args" = ["data-reset=1 aks-data-identity=2"]
