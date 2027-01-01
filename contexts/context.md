@@ -27,8 +27,8 @@
 
 | 分支 / Commit | 状态 | 镜像位置 | 说明 |
 | --- | --- | --- | --- |
-| `feat/v112-deep-sleep-stack` @ `17d36a1` | **已永久刷入 `boot_a`（稳定保底）** | `/Volumes/POWERDISK/unixnu_work/release_17d36a1/` | 过夜实测 12h 息屏合盖仅掉电 9%（~0.28W），单层 DPU 稳定模式，含全套防卡键/深睡/Touch ID/vSMC |
-| `feat/v112-pro-display-pack` | **当前测试分支（待 `fastboot boot`）** | `/Users/alien/Downloads/images-macos-16k-16gb-v103-touchid/boot-16gb.img` | 在 `17d36a1` 基础上合入第一+第二梯队 6 个上游 PR（`#296/#371/#372/#377/#406/#407`）+ 4 个 `GopFramebuffer` PR，开启 4 层 DPU 测试；已撤回 `#409` 避免无持久 NVRAM 触发「建议维修」误报 |
+| `feat/v112-pro-display-pack` @ `f22a765` | **当前已永久刷入 `boot_a`** | `/Volumes/POWERDISK/unixnu_work/release_f22a765/` | SHA-256 `4124a709...7bf22`；在 `17d36a1` 深睡基线上合入 `#296/#371/#372/#377/#406/#407` + `GopFramebuffer#34~#37`，开启 4 层 DPU 防光标饿死调度，已撤回 `#409` |
+| `feat/v112-deep-sleep-stack` @ `17d36a1` | 上一版单层稳定归档（可随时回滚） | `/Volumes/POWERDISK/unixnu_work/release_17d36a1/` | 过夜实测 12h 息屏合盖仅掉电 9%（~0.28W），单层 DPU 稳定模式，含全套防卡键/深睡/Touch ID/vSMC |
 
 - **本地构建根目录**：`/Volumes/POWERDISK/unixnu_work/local_build/`
 - **一键增量构建脚本**：`/Volumes/POWERDISK/unixnu_work/local_build/run_local_build.sh <branch>`
