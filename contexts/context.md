@@ -28,7 +28,7 @@
 | 分支 / Commit | 状态 | 镜像位置 | 说明 |
 | --- | --- | --- | --- |
 | `feat/v112-deep-sleep-stack` @ `17d36a1` | **已永久刷入 `boot_a`（稳定保底）** | `/Volumes/POWERDISK/unixnu_work/release_17d36a1/` | 过夜实测 12h 息屏合盖仅掉电 9%（~0.28W），单层 DPU 稳定模式，含全套防卡键/深睡/Touch ID/vSMC |
-| `feat/v112-pro-display-pack` @ `de283dd` | **当前测试分支（待 `fastboot boot`）** | `/Users/alien/Downloads/images-macos-16k-16gb-v103-touchid/boot-16gb.img` | 在 `17d36a1` 基础上合入第一+第二梯队全部 7 个上游 PR + 4 个 `GopFramebuffer` PR，并重新开启 4 层 DPU 测试 |
+| `feat/v112-pro-display-pack` | **当前测试分支（待 `fastboot boot`）** | `/Users/alien/Downloads/images-macos-16k-16gb-v103-touchid/boot-16gb.img` | 在 `17d36a1` 基础上合入第一+第二梯队 6 个上游 PR（`#296/#371/#372/#377/#406/#407`）+ 4 个 `GopFramebuffer` PR，开启 4 层 DPU 测试；已撤回 `#409` 避免无持久 NVRAM 触发「建议维修」误报 |
 
 - **本地构建根目录**：`/Volumes/POWERDISK/unixnu_work/local_build/`
 - **一键增量构建脚本**：`/Volumes/POWERDISK/unixnu_work/local_build/run_local_build.sh <branch>`
@@ -106,7 +106,8 @@
 - **UFS 吞吐**：commit `631caec` 移除了拖慢小文件的 `native-ufs-wait=2`；`patches/ufs-pr32-ah8-default.patch` 启用默认 AH8 50ms 节能。
 - **电池与旁路充电**：
   - commit `c113031`：旁路充电超限自动升级保护；
-  - PR #294（已合入 `87fd234`）：修复 `ShengBattery.cpp` `CHG_ONLY` 状态导致休眠期间不进快充（电量卡在 76%/84% 不动）；合入 PR #409 时已显式保留此修复。
+  - PR #294（已合入 `87fd234`）：修复 `ShengBattery.cpp` `CHG_ONLY` 状态导致休眠期间不进快充（电量卡在 76%/84% 不动）；
+  - **PR #409 踩坑红线（暂缓合入）**：在无真实可写持久 NVRAM (`IODTNVRAM`) 后端的 `sheng` 上发布 `AppleSmartBatteryPack` / `AppleSmartBatteryBank` 会激活 `macOS 27.3` `powerd` 的 `batteryHealth` 评估引擎，后者每 10 秒尝试写 `IODeviceTree:/options` (`battery-health` + `IONVRAM-SYNCNOW-PROPERTY`) 并因 `kIOReturnIOError (0xe00002ca)` 失败，最终导致「系统报告 → 电源」将健康电池误报为**「建议维修（Service Recommended）」**且最大容量显示 `—`。**除非上游补齐可写持久 NVRAM，否则合入 `upstream/main` 时需保持撤回 PR #409**。
 
 ---
 
@@ -114,13 +115,13 @@
 
 > **重要**：今后合并 `upstream/main` 时，一旦上游正式合入了以下任意 PR，**必须检查对应本地补丁或 merge commit 是否已冗余**，避免重复 apply 失败或代码重复！
 
-### A. 本仓库已合入的上游 Open PR（共 9 个）
+### A. 本仓库已合入的上游 Open PR（共 8 个生效，1 个已撤回）
 
 | PR 编号 | 主题 | 本地合入 Commit | 上游合入后注意事项 |
 | --- | --- | --- | --- |
 | **#408** (含 **#389**) | 完整平台深睡电源栈（3 层 `QcomPMGR` + 集群休眠 TCS + Wi-Fi/BT/Audio/Kbd/Display 深睡） | `87fd234`、`6a5c9ea` | 保留我们在 `ShengAls.c`/`ShengAlsHidService.cpp`/`VideoProbe.cpp` 的额外增强与弱符号桩 |
-| **#294** | 修复休眠/低负载 `CHG_ONLY` 不充电问题 (`ShengBattery.cpp`) | `87fd234` | 已与 #409 融合，合入上游时确认 `CHG_ONLY` 判断未丢 |
-| **#409** | 发布 `AppleSmartBatteryPack` 与电芯组数据供 `powerd` 读取 | `0fb0fca` | 确认 `CHG_ONLY` 修复保留；跑 `check-battery-host.py` |
+| **#294** | 修复休眠/低负载 `CHG_ONLY` 不充电问题 (`ShengBattery.cpp`) | `87fd234` | 合入上游时确认 `CHG_ONLY` 判断未丢 |
+| **#409** *(已撤回)* | 发布 `AppleSmartBatteryPack` 与电芯组数据供 `powerd` 读取 | `0fb0fca` → 已撤回 | **勿合入（除非上游已有可写持久 `IODTNVRAM`）**，否则触发 `0xe00002ca` 报错并导致系统报告误报「建议维修」 |
 | **#371** | 为 ADT `sgx` 节点标记 `device_type` 以修复显示扫描 | `58f6533` | 配合 `GopFramebuffer#34` |
 | **#296** | XNU `open_nocancel` 补丁（`patches/xnu-12377/sheng-launchd-removable-view.patch`），SIP 开启下真正持久化禁用 `launchd` 任务 | `b761c9c` | 上游合入后核对 `patches/xnu-12377/series` 无重复条目；验证 `_open_nocancel` 调用 `_sheng_launchd_open_view` |
 | **#372** | DPU9 动态刷新率（`30/48/50/60/90/120/144 Hz`）+ 900 nits 背光标称映射 + 模式切换防亮度跳变 | `3cefba6` | **高危冲突文件**：`board.toml`（保 `MenuBarAgent`）、`AppleARMBacklight.cpp`（保 22ms 唤醒）、`ShengDpu9Backend.cpp`（保 PCC 与 `refresh_diag`）；注：上游未更新 `check-backlight-curve-host.py` 旧 500 nits 断言 |
@@ -181,7 +182,7 @@
    - `package/ShengAls.c` + `package/ShengAlsHidService.cpp`（保 `sheng_als_sleep_quiesce` 与 `native_als_hid_sleep_suppressed` 门控）
    - `package/ShengSleep.cpp`（保电源键状态机、弱默认桩、睡眠前键盘释放通知）
    - `package/ShengKeyboardCover.cpp`（保 50ms I2C 超时、16 帧排空、单次失败立即 `releaseStuckKeys()`）
-   - `package/ShengBattery.cpp`（保 PR #294 `CHG_ONLY` 修复与 PR #409 `AppleSmartBatteryPack`）
+   - `package/ShengBattery.cpp`（保 PR #294 `CHG_ONLY` 修复；在无持久 NVRAM 前**不要**发布 `AppleSmartBatteryPack`）
    - `package/VideoProbe.cpp`（保空闲 `MM1` 撤票）与 `package/ShengCpufreq.cpp`（保 `kern.unixnu_dev_mode`）
 4. **运行核心 Host 测试套件**：
    - `check-launchd-job-lists-host.py`、`check-boot-watchdog-policy.py`、`check-vmm-hide-policy-host.py`
@@ -199,5 +200,5 @@
      - `_sheng_als_sleep_quiesce` (`S`)、`_native_als_hid_sleep_suppressed` (`S`)
      - `_sheng_dpu9_set_matrix` (`S`)、`_sheng_als_ambient_event_color` (`S`)
      - `_native_dpu9_refresh_diag` (`S`)、`_native_dpu9_color_diag` (`S`)、`_sheng_dpu9_present_checked` (`S`)
-   - **关键字符串**：`disp-standby=3`、`virtual-smc=1`、`AppleSmartBatteryPack`、`unixnu_launchd_lists`、`unixnu_swap_diag`、`[planes why]`、`MenuBarAgent,583d94`、`sgx\0`；**无** `oled-panel` / `has-dynamic-island`。
+   - **关键字符串**：`disp-standby=3`、`virtual-smc=1`、`unixnu_launchd_lists`、`unixnu_swap_diag`、`[planes why]`、`MenuBarAgent,583d94`、`sgx\0`；**无** `oled-panel` / `has-dynamic-island` / `AppleSmartBatteryPack`（在无持久 NVRAM 前）。
 6. **真机验证顺序**：永远先 `fastboot boot boot-16gb.img` 验证亮屏、Touch ID、视频播放、键盘与休眠唤醒，确认无回归后再 `fastboot flash boot_a`。
